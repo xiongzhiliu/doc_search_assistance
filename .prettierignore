@@ -1,0 +1,11 @@
+dist/
+release/
+public/vendor/
+node_modules/
+test-fixtures/
+coverage/
+tests/e2e/last-run-results.json
+package-lock.json
+*.zip
+*.pdf
+*.bat

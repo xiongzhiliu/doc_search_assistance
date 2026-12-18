@@ -1,0 +1,9 @@
+node_modules/
+dist/
+release/
+public/vendor/
+test-fixtures/
+coverage/
+tests/e2e/last-run-results.json
+.DS_Store
+Thumbs.db
