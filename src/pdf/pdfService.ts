@@ -121,6 +121,9 @@ export class OfflinePdfService {
   /** 按渲染目标 canvas 记录当前进行中的 RenderTask，防止快速缩放/翻页冲突 */
   private readonly activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
 
+  /** 按文字层容器记录当前进行中的 PDF.js TextLayer，防止快速缩放/滚动冲突 */
+  private readonly activeTextLayers = new WeakMap<HTMLElement, pdfjsLib.TextLayer>();
+
   registerSource(docId: string, loader: () => Promise<ArrayBuffer | null>): void {
     this.bufferSources.set(docId, loader);
   }
@@ -352,6 +355,57 @@ export class OfflinePdfService {
       if (this.activeRenders.get(canvas) === renderTask) {
         this.activeRenders.delete(canvas);
       }
+      page.cleanup();
+    }
+  }
+
+  /**
+   * 为已渲染的 PDF 页面叠加透明可选中文字层（PDF.js TextLayer），
+   * 支持直接在右侧预览图上鼠标拖选、复制、检索或向助教提问。
+   * 返回 false 表示该页无原生文字（例如纯图扫描页，可回退到 OCR 文字层）。
+   */
+  async renderPageTextLayer(
+    docId: string,
+    pageNumber: number,
+    container: HTMLElement,
+    scale: number,
+  ): Promise<boolean> {
+    const prevLayer = this.activeTextLayers.get(container);
+    if (prevLayer) {
+      prevLayer.cancel();
+      this.activeTextLayers.delete(container);
+    }
+
+    container.innerHTML = '';
+    container.style.setProperty('--scale-factor', String(scale));
+
+    const pdfDoc = await this.getDocument(docId);
+    if (!pdfDoc || pageNumber < 1 || pageNumber > pdfDoc.numPages) {
+      return false;
+    }
+
+    const page = await pdfDoc.getPage(pageNumber);
+    try {
+      const viewport = page.getViewport({ scale });
+      const textContent = await page.getTextContent();
+      if (textContent.items.length === 0) {
+        return false;
+      }
+
+      const textLayer = new pdfjsLib.TextLayer({
+        textContentSource: textContent,
+        container,
+        viewport,
+      });
+      this.activeTextLayers.set(container, textLayer);
+      await textLayer.render();
+      return true;
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortException') {
+        return false;
+      }
+      return false;
+    } finally {
       page.cleanup();
     }
   }

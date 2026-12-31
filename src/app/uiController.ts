@@ -8,6 +8,7 @@ import {
   type ExamFilterMode,
   type MatchOccurrence,
   type PageExamTag,
+  type PageIndexRecord,
   type PageSearchHit,
   type ResultViewMode,
   type SearchMode,
@@ -479,6 +480,7 @@ export class UiController {
       </main>
 
       <div id="thumb-hover-preview" class="thumb-hover-preview hidden"></div>
+      <div id="reader-selection-popover" class="reader-selection-popover hidden"></div>
       <div id="ai-widget-root" class="ai-widget-root"></div>
       <div id="modal-root"></div>
       <div id="drop-overlay" class="drop-overlay hidden">松开鼠标导入文档（支持 PDF / PPTX / DOCX / TXT / MD）</div>
@@ -1010,6 +1012,161 @@ export class UiController {
     });
 
     this.setupPaneResizers();
+    this.setupReaderTextSelectionPopover();
+  }
+
+  /**
+   * 监听右侧阅读器（PDF 文字层 / OCR 照片文字层 / PPTX & DOCX 富文本）的鼠标划词选择，
+   * 弹出轻量快捷操作条：复制 / 检索选中词 / 问助教。
+   */
+  private setupReaderTextSelectionPopover(): void {
+    const popover = this.qs<HTMLElement>('#reader-selection-popover');
+    const readerPane = this.qs<HTMLElement>('#pane-reader');
+
+    const hidePopover = (): void => {
+      popover.classList.add('hidden');
+      popover.innerHTML = '';
+    };
+
+    const showPopoverForSelection = (): void => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        hidePopover();
+        return;
+      }
+      const text = sel.toString().replace(/\s+/g, ' ').trim();
+      if (!text) {
+        hidePopover();
+        return;
+      }
+      const anchorNode = sel.anchorNode;
+      const focusNode = sel.focusNode;
+      if (
+        !anchorNode ||
+        !focusNode ||
+        !readerPane.contains(anchorNode) ||
+        !readerPane.contains(focusNode)
+      ) {
+        hidePopover();
+        return;
+      }
+
+      const range = sel.getRangeAt(0);
+      const rect = range.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        hidePopover();
+        return;
+      }
+
+      const shortPreview = text.length > 16 ? `${text.slice(0, 16)}…` : text;
+      popover.innerHTML = `
+        <button type="button" class="sel-pop-btn" data-sel-act="copy" title="复制选中文字 (Ctrl+C)">📋 复制</button>
+        <button type="button" class="sel-pop-btn" data-sel-act="search" title="用选中内容检索资料库：${escapeHtml(shortPreview)}">🔍 检索</button>
+        <button type="button" class="sel-pop-btn sel-pop-accent" data-sel-act="ask" title="发送选中内容向右下角助教提问">✦ 问助教</button>
+      `;
+
+      popover.classList.remove('hidden');
+      const popW = Math.max(210, popover.offsetWidth || 220);
+      const popH = popover.offsetHeight || 34;
+      const centerX = rect.left + rect.width / 2;
+      const left = Math.max(10, Math.min(window.innerWidth - popW - 10, centerX - popW / 2));
+      const top = rect.top > popH + 56 ? rect.top - popH - 8 : rect.bottom + 8;
+      popover.style.left = `${Math.round(left)}px`;
+      popover.style.top = `${Math.round(top)}px`;
+
+      popover.querySelector('[data-sel-act="copy"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void navigator.clipboard.writeText(text).then(() => {
+          this.showToast(`已复制选中文字（${text.length} 字）。`);
+        });
+        hidePopover();
+      });
+
+      popover.querySelector('[data-sel-act="search"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const input = this.qs<HTMLInputElement>('#search-input');
+        input.value = text;
+        this.runSearch(text, true);
+        this.setMobilePane('results');
+        hidePopover();
+      });
+
+      popover.querySelector('[data-sel-act="ask"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const doc = this.primaryReader.docId
+          ? this.library.getDocById(this.primaryReader.docId)
+          : undefined;
+        const loc = doc ? `（来自《${doc.name}》第 ${this.primaryReader.pageNumber} 页）` : '';
+        this.aiWidget.openAndAsk(
+          `请结合资料库详细解释以下选中内容${loc}，并说明其在考试中的核心要点或公式用法：\n「${text}」`,
+          true,
+        );
+        hidePopover();
+      });
+    };
+
+    readerPane.addEventListener('mouseup', () => {
+      window.setTimeout(showPopoverForSelection, 10);
+    });
+
+    document.addEventListener('pointerdown', (e) => {
+      const target = e.target as Node | null;
+      if (target && popover.contains(target)) {
+        return;
+      }
+      hidePopover();
+    });
+
+    document.addEventListener(
+      'scroll',
+      () => {
+        if (!popover.classList.contains('hidden')) {
+          hidePopover();
+        }
+      },
+      true,
+    );
+  }
+
+  /**
+   * 为 OCR 识别后的照片页或扫描 PDF 页构建透明可选中文字层（按 OCR 坐标精确定位）。
+   */
+  private renderOcrSelectableLayer(
+    container: HTMLElement,
+    pageRec: PageIndexRecord | undefined,
+    widthPx: number,
+    heightPx: number,
+  ): void {
+    container.innerHTML = '';
+    if (!pageRec || !pageRec.normText || pageRec.segments.length < 6) {
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i + 5 < pageRec.segments.length; i += 6) {
+      const start = pageRec.segments[i] ?? 0;
+      const end = pageRec.segments[i + 1] ?? 0;
+      const x = pageRec.segments[i + 2] ?? 0;
+      const y = pageRec.segments[i + 3] ?? 0;
+      const w = pageRec.segments[i + 4] ?? 0;
+      const h = pageRec.segments[i + 5] ?? 0;
+      const slice = pageRec.normText.slice(start, end);
+      if (!slice.trim() || w <= 0 || h <= 0) {
+        continue;
+      }
+      const span = document.createElement('span');
+      span.className = 'ocr-text-span';
+      span.textContent = `${slice} `;
+      span.style.left = `${x * 100}%`;
+      span.style.top = `${y * 100}%`;
+      span.style.width = `${w * 100}%`;
+      span.style.height = `${h * 100}%`;
+      const fontPx = Math.max(9, Math.min(48, Math.round(h * heightPx * 0.86)));
+      span.style.fontSize = `${fontPx}px`;
+      span.style.lineHeight = `${Math.max(10, Math.round(h * heightPx))}px`;
+      void widthPx;
+      frag.appendChild(span);
+    }
+    container.appendChild(frag);
   }
 
   private toggleLeftPane(forceCollapsed?: boolean): void {
@@ -3254,6 +3411,16 @@ export class UiController {
       wrapper.style.width = `${targetWidthPx}px`;
       wrapper.style.height = `${estH}px`;
 
+      const hl = document.createElement('div');
+      hl.className = 'highlight-layer';
+      hl.dataset.hl = slot;
+      hl.dataset.hlPage = String(p);
+
+      const textLayer = document.createElement('div');
+      textLayer.className = 'textLayer ocr-text-layer';
+      textLayer.dataset.textLayer = slot;
+      textLayer.dataset.textPage = String(p);
+
       if (rec?.imageDataUrl) {
         const img = document.createElement('img');
         img.className = 'photo-page-img';
@@ -3263,17 +3430,14 @@ export class UiController {
           if (img.naturalWidth > 0 && img.naturalHeight > 0) {
             const realH = Math.round((targetWidthPx * img.naturalHeight) / img.naturalWidth);
             wrapper.style.height = `${realH}px`;
+            this.renderOcrSelectableLayer(textLayer, rec, targetWidthPx, realH);
           }
         };
         wrapper.appendChild(img);
       }
 
-      const hl = document.createElement('div');
-      hl.className = 'highlight-layer';
-      hl.dataset.hl = slot;
-      hl.dataset.hlPage = String(p);
-
-      wrapper.appendChild(hl);
+      this.renderOcrSelectableLayer(textLayer, rec, targetWidthPx, estH);
+      wrapper.append(hl, textLayer);
       pageShell.append(pageBadge, wrapper);
       stack.appendChild(pageShell);
     }
@@ -3372,10 +3536,12 @@ export class UiController {
         <div class="pdf-page-wrapper" data-wrapper="${slot}" data-page-slot="${state.pageNumber}">
           <canvas class="pdf-canvas" data-canvas="${slot}" data-page="${state.pageNumber}"></canvas>
           <div class="highlight-layer" data-hl="${slot}" data-hl-page="${state.pageNumber}"></div>
+          <div class="textLayer pdf-text-layer" data-text-layer="${slot}" data-text-page="${state.pageNumber}"></div>
         </div>
       `;
       const wrapperEl = stageEl.querySelector<HTMLElement>(`[data-wrapper="${slot}"]`);
       const canvas = stageEl.querySelector<HTMLCanvasElement>(`[data-canvas="${slot}"]`);
+      const textLayerEl = stageEl.querySelector<HTMLElement>(`[data-text-layer="${slot}"]`);
       if (!wrapperEl || !canvas) {
         return;
       }
@@ -3391,12 +3557,28 @@ export class UiController {
       }
       wrapperEl.style.width = `${rendered.cssWidth}px`;
       wrapperEl.style.height = `${rendered.cssHeight}px`;
+      wrapperEl.style.setProperty('--scale-factor', String(scale));
       this.renderedStageMeta[slot] = {
         docId: doc.docId,
         mode: 'single',
         zoomKey: `${state.fitMode}:${scale}`,
       };
       this.renderHighlightLayer(slot, true);
+      if (textLayerEl) {
+        void this.library.pdfService
+          .renderPageTextLayer(doc.docId, state.pageNumber, textLayerEl, scale)
+          .then((hasNativeText) => {
+            if (!hasNativeText) {
+              const rec = this.library.getPageRecord(doc.docId, state.pageNumber);
+              this.renderOcrSelectableLayer(
+                textLayerEl,
+                rec,
+                rendered.cssWidth,
+                rendered.cssHeight,
+              );
+            }
+          });
+      }
       return;
     }
 
@@ -3435,7 +3617,12 @@ export class UiController {
       hl.dataset.hl = slot;
       hl.dataset.hlPage = String(p);
 
-      wrapper.append(canvas, hl);
+      const textLayer = document.createElement('div');
+      textLayer.className = 'textLayer pdf-text-layer';
+      textLayer.dataset.textLayer = slot;
+      textLayer.dataset.textPage = String(p);
+
+      wrapper.append(canvas, hl, textLayer);
       pageShell.append(pageBadge, wrapper);
       stack.appendChild(pageShell);
     }
@@ -3456,6 +3643,9 @@ export class UiController {
       const canvasEl = stack.querySelector<HTMLCanvasElement>(
         `[data-canvas="${slot}"][data-page="${pageNum}"]`,
       );
+      const textLayerEl = stack.querySelector<HTMLElement>(
+        `[data-text-layer="${slot}"][data-text-page="${pageNum}"]`,
+      );
       if (!wrapperEl || !canvasEl || canvasEl.dataset.rendered === '1') {
         return;
       }
@@ -3473,7 +3663,24 @@ export class UiController {
         }
         wrapperEl.style.width = `${rendered.cssWidth}px`;
         wrapperEl.style.height = `${rendered.cssHeight}px`;
+        wrapperEl.style.setProperty('--scale-factor', String(scale));
         this.renderHighlightForPage(slot, doc.docId, pageNum, pageNum === state.pageNumber);
+        if (textLayerEl) {
+          void this.library.pdfService
+            .renderPageTextLayer(doc.docId, pageNum, textLayerEl, scale)
+            .then((hasNativeText) => {
+              const checkSeq = slot === 'primary' ? this.renderSeqPrimary : this.renderSeqSecondary;
+              if (!hasNativeText && seq === checkSeq) {
+                const rec = this.library.getPageRecord(doc.docId, pageNum);
+                this.renderOcrSelectableLayer(
+                  textLayerEl,
+                  rec,
+                  rendered.cssWidth,
+                  rendered.cssHeight,
+                );
+              }
+            });
+        }
       } catch {
         canvasEl.dataset.rendered = '0';
       }

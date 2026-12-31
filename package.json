@@ -1,6 +1,6 @@
 {
   "name": "offline-pdf-search",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "private": true,
   "description": "中文离线 PDF 检索工具 — 面向开卷考试的本地零联网全文检索与原页阅读器",
   "type": "module",
@@ -31,7 +31,7 @@
     "productName": "中文离线PDF检索工具",
     "asar": true,
     "directories": {
-      "output": "release/desktop-v2.4.0",
+      "output": "release/desktop-v2.5.0",
       "buildResources": "build"
     },
     "files": [

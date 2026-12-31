@@ -97,10 +97,10 @@ export class AiCornerWidget {
       if (modalRoot && modalRoot.contains(target)) {
         return;
       }
-      // 点击“解析此页”或“附加课件页”触发按钮时交给按钮自身打开逻辑，不提前收起
+      // 点击“解析此页”、“附加课件页”或阅读器划词弹窗触发按钮时交给按钮自身打开逻辑，不提前收起
       if (
         target.closest(
-          '[data-act="ask-ai-page"], [data-act="attach-page-ai"], .hit-ai-btn, .hit-attach-btn',
+          '[data-act="ask-ai-page"], [data-act="attach-page-ai"], .hit-ai-btn, .hit-attach-btn, #reader-selection-popover',
         )
       ) {
         return;
