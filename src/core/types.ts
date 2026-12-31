@@ -116,6 +116,8 @@ export interface DocumentRecord {
   hasFileHandle: boolean;
   /** 是否在本地缓存了原文 Blob（供离线/关闭重开后免重选直接阅读） */
   hasCachedBlob: boolean;
+  /** 单文档级画质增强覆盖：true 强制开启 / false 强制关闭 / undefined 跟随全局设置 */
+  imageEnhanceEnabled?: boolean;
   indexedAt: number;
 }
 
@@ -363,11 +365,31 @@ export interface WorkspaceSessionState {
   aiPanelHeight?: number;
 }
 
+export type ImageEnhancePreset = 'natural' | 'scan-white' | 'strong-deblur';
+
+export interface ImageEnhanceConfig {
+  /** 总开关：是否启用照片与扫描件画质增强 */
+  enabled: boolean;
+  /** 畸变纠正：自动透视梯形校正 + 微小倾角拉直 */
+  perspectiveAndDeskew: boolean;
+  /** 去模糊：多尺度边缘反锐化掩膜与防噪文字清晰化 */
+  deblur: boolean;
+  /** 去阴影与对比度均衡（消除暗角/光照不均） */
+  illuminationAndContrast: boolean;
+  /** 增强风格预设 */
+  preset: ImageEnhancePreset;
+  /** 导入照片新建文档时默认自动应用增强 */
+  autoApplyOnPhotoImport: boolean;
+  /** 在右侧阅读器浏览扫描 PDF 页 / 照片页时自动应用画质增强显示 */
+  autoApplyInReader: boolean;
+}
+
 export interface AppSettings {
   ocrEnabled: boolean;
   cacheBlobsForOfflineRestart: boolean;
   theme: 'light' | 'dark';
   defaultSearchMode: SearchMode;
+  imageEnhance: ImageEnhanceConfig;
   ai: AiConfig;
   /** 多套已保存的模型路由与 API 配置方案 */
   aiProfiles: AiProviderProfile[];

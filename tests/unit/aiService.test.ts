@@ -113,7 +113,7 @@ describe('AI 服务路由规范化、多模态图片载荷与安全 Markdown 引
     expect(extractFirstImageDataUrlFromHtml('<p>无图片</p>')).toBeUndefined();
   });
 
-  it('安全转义 HTML 并将已知页码引用转换为可点击按钮', () => {
+  it('安全转义 HTML 并将已知页码引用转换为紧凑可点击角标按钮', () => {
     const html = renderAiMarkdownToSafeHtml(
       '结论：**路径损耗**见 [第2章.pdf 第5页]，禁止 <script>alert(1)</script>',
       [{ docId: 'doc-1', docName: '第2章.pdf', pageNumber: 5 }],
@@ -123,5 +123,31 @@ describe('AI 服务路由规范化、多模态图片载荷与安全 Markdown 引
     expect(html).toContain('<strong>路径损耗</strong>');
     expect(html).toContain('data-ai-doc="doc-1"');
     expect(html).toContain('data-ai-page="5"');
+  });
+
+  it('支持离线 KaTeX 渲染行内/块级 LaTeX 公式与 Markdown 表格及列表', () => {
+    const sample = [
+      '### OFDM 参数验证',
+      '| 验证项 | 公式计算 | 结论 |',
+      '| --- | --- | --- |',
+      '| 抗频选验证 | \\(B_C=\\frac{1}{2\\pi\\sigma_\\tau}\\approx 796\\,\\text{kHz}\\) | 满足平坦衰落 [无线传输技术与网络-4-OFDM.pdf 第72页] |',
+      '',
+      '$$N_{u,\\max} = \\frac{B}{\\Delta f} = 60$$',
+      '',
+      '- 单符号比特数：$R_b T_S = 96\\,\\text{bits}$，价格 $100 不应误判为公式',
+    ].join('\n');
+
+    const html = renderAiMarkdownToSafeHtml(sample, [
+      { docId: 'doc-ofdm', docName: '无线传输技术与网络-4-OFDM.pdf', pageNumber: 72 },
+    ]);
+    expect(html).toContain('<table class="ai-md-table">');
+    expect(html).toContain('<th>验证项</th>');
+    expect(html).toContain('class="katex"');
+    expect(html).toContain('class="ai-math-block"');
+    expect(html).toContain('class="ai-math-inline"');
+    expect(html).toContain('<ul class="ai-md-list">');
+    expect(html).toContain('$100');
+    expect(html).toContain('data-ai-doc="doc-ofdm"');
+    expect(html).toContain('>P72</button>');
   });
 });

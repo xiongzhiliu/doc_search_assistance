@@ -1,5 +1,6 @@
 import { analyzePageExamFeatures } from '../core/examClassifier';
 import { buildDocumentId, computeContentHash } from '../core/hash';
+import { enhanceCanvas } from '../core/imageEnhance';
 import { executeSearch } from '../core/searchEngine';
 import { findSimilarPages, invalidateSemanticIndexCache } from '../core/semanticSearch';
 import {
@@ -1322,16 +1323,20 @@ export class LibraryManager {
         this.notify();
 
         try {
-          const canvas = pageRec.imageDataUrl
+          const rawCanvas = pageRec.imageDataUrl
             ? await renderImageDataUrlToCanvas(pageRec.imageDataUrl, 1800)
             : await this.pdfService.renderPageToOffscreenCanvas(
                 doc.docId,
                 pageRec.pageNumber,
                 1400,
               );
-          if (!canvas) {
+          if (!rawCanvas) {
             continue;
           }
+          const useEnhance = doc.imageEnhanceEnabled ?? this.settings.imageEnhance.enabled;
+          const canvas = useEnhance
+            ? enhanceCanvas(rawCanvas, this.settings.imageEnhance).canvas
+            : rawCanvas;
           const out = await recognizeCanvasOffline(canvas);
           if (out.normText.trim()) {
             const wasNoText = pageRec.textSource === 'none';
@@ -1413,12 +1418,16 @@ export class LibraryManager {
     this.notify();
 
     try {
-      const canvas = pageRec.imageDataUrl
+      const rawCanvas = pageRec.imageDataUrl
         ? await renderImageDataUrlToCanvas(pageRec.imageDataUrl, 1800)
         : await this.pdfService.renderPageToOffscreenCanvas(docId, pageNumber, 1400);
-      if (!canvas) {
+      if (!rawCanvas) {
         return { ok: false, chars: 0, message: '无法渲染该页画布，请先确认文件已就绪。' };
       }
+      const useEnhance = doc.imageEnhanceEnabled ?? this.settings.imageEnhance.enabled;
+      const canvas = useEnhance
+        ? enhanceCanvas(rawCanvas, this.settings.imageEnhance).canvas
+        : rawCanvas;
       const out = await recognizeCanvasOffline(canvas);
       if (!out.normText.trim()) {
         return {
@@ -1475,6 +1484,55 @@ export class LibraryManager {
   }
 
   /**
+   * 单独为某份文档开启、关闭或重置（跟随全局）画质增强，并持久化保存。
+   */
+  async setDocumentImageEnhance(
+    docId: string,
+    enabled: boolean | undefined,
+  ): Promise<DocumentRecord | null> {
+    const doc = this.getDocById(docId);
+    if (!doc) {
+      return null;
+    }
+    doc.imageEnhanceEnabled = enabled;
+    await saveDocument(doc);
+    this.notify();
+    return doc;
+  }
+
+  /**
+   * 对单个文件执行本地离线 OCR（照片文档会识别全部页；PDF 优先识别无文字扫描页，若全部已有字则跳过）。
+   */
+  async runOcrOnSingleDocument(
+    docId: string,
+  ): Promise<{ recognizedPages: number; message: string }> {
+    const doc = this.getDocById(docId);
+    if (!doc) {
+      return { recognizedPages: 0, message: '未找到目标文档。' };
+    }
+    const avail = await checkOfflineOcrPack();
+    if (!avail.available) {
+      return { recognizedPages: 0, message: avail.reason };
+    }
+    const docPages = this.pages
+      .filter((p) => p.docId === docId)
+      .sort((a, b) => a.pageNumber - b.pageNumber);
+    const fmt = doc.format ?? 'pdf';
+    const targets = fmt === 'images' ? docPages : docPages.filter((p) => p.textSource === 'none');
+    if (targets.length === 0) {
+      return {
+        recognizedPages: 0,
+        message: `「${doc.name}」所有页面均已具备可检索文字，无需重复 OCR。`,
+      };
+    }
+    const recognized = await this.runOcrOnDocPages(doc, targets);
+    return {
+      recognizedPages: recognized,
+      message: `「${doc.name}」离线 OCR 完成：共识别 ${recognized} / ${targets.length} 页。`,
+    };
+  }
+
+  /**
    * 批量对当前资料库中全部无文字扫描页执行本地离线 OCR 识别。
    */
   async runOcrOnNoTextPages(
@@ -1526,17 +1584,21 @@ export class LibraryManager {
         this.notify();
 
         try {
-          const canvas = pageRec.imageDataUrl
+          const rawCanvas = pageRec.imageDataUrl
             ? await renderImageDataUrlToCanvas(pageRec.imageDataUrl, 1800)
             : await this.pdfService.renderPageToOffscreenCanvas(
                 doc.docId,
                 pageRec.pageNumber,
                 1400,
               );
-          if (!canvas) {
+          if (!rawCanvas) {
             failedPages += 1;
             continue;
           }
+          const useEnhance = doc.imageEnhanceEnabled ?? this.settings.imageEnhance.enabled;
+          const canvas = useEnhance
+            ? enhanceCanvas(rawCanvas, this.settings.imageEnhance).canvas
+            : rawCanvas;
           const out = await recognizeCanvasOffline(canvas);
           if (out.normText.trim()) {
             pageRec.normText = out.normText;

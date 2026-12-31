@@ -530,18 +530,7 @@ export class AiCornerWidget {
     }
 
     const citations = msg.citations ?? [];
-    const citationsHtml =
-      citations.length > 0
-        ? `<div class="ai-msg-citations">
-            <span class="ai-cite-label">参考页：</span>
-            ${citations
-              .map(
-                (c) =>
-                  `<button type="button" class="ai-cite-btn" data-ai-doc="${escapeHtml(c.docId)}" data-ai-page="${c.pageNumber}">${escapeHtml(c.docName)} P${c.pageNumber}</button>`,
-              )
-              .join('')}
-          </div>`
-        : '';
+    const citationsHtml = this.buildCitationsBarHtml(citations);
 
     const isCurrentStreaming = this.isStreaming && msg.id === this.streamingMsgId;
     const ragPanelHtml = this.buildRagPanelHtml(msg, isCurrentStreaming && !msg.content);
@@ -634,6 +623,33 @@ export class AiCornerWidget {
     `;
   }
 
+  private buildCitationsBarHtml(citations: readonly AiCitation[]): string {
+    if (citations.length === 0) {
+      return '';
+    }
+    const maxVisible = 3;
+    const renderBtn = (c: AiCitation): string => {
+      const shortDoc = c.docName.replace(/\.(pdf|pptx?|docx?|txt|md)$/i, '');
+      return `<button type="button" class="ai-cite-btn ai-cite-footer-btn" data-ai-doc="${escapeHtml(c.docId)}" data-ai-page="${c.pageNumber}" title="${escapeHtml(`${c.docName} · 第 ${c.pageNumber} 页`)}"><span class="ai-cite-docname">${escapeHtml(shortDoc)}</span><span class="ai-cite-pnum">P${c.pageNumber}</span></button>`;
+    };
+
+    const visibleHtml = citations.slice(0, maxVisible).map(renderBtn).join('');
+    const hiddenItems = citations.slice(maxVisible);
+    if (hiddenItems.length === 0) {
+      return `<div class="ai-msg-citations"><span class="ai-cite-label">参考页：</span>${visibleHtml}</div>`;
+    }
+
+    const extraHtml = hiddenItems.map(renderBtn).join('');
+    return `
+      <div class="ai-msg-citations">
+        <span class="ai-cite-label">参考页 (${citations.length})：</span>
+        ${visibleHtml}
+        <button type="button" class="ai-cite-toggle-btn" data-toggle-more-cites="1" data-extra-count="${hiddenItems.length}">+ 其余 ${hiddenItems.length} 页 ▾</button>
+        <div class="ai-cite-extra hidden">${extraHtml}</div>
+      </div>
+    `;
+  }
+
   private bindCitationButtons(root: HTMLElement): void {
     root.querySelectorAll<HTMLButtonElement>('[data-ai-doc]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -642,6 +658,20 @@ export class AiCornerWidget {
         if (docId && Number.isFinite(page)) {
           this.host.onJumpToCitation(docId, page);
         }
+      });
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-toggle-more-cites]').forEach((toggleBtn) => {
+      toggleBtn.addEventListener('click', () => {
+        const wrap = toggleBtn.closest('.ai-msg-citations');
+        const extra = wrap?.querySelector<HTMLElement>('.ai-cite-extra');
+        if (!extra) {
+          return;
+        }
+        const willShow = extra.classList.contains('hidden');
+        extra.classList.toggle('hidden', !willShow);
+        const cnt = toggleBtn.dataset.extraCount ?? '';
+        toggleBtn.textContent = willShow ? '收起其余参考页 ▴' : `+ 其余 ${cnt} 页 ▾`;
       });
     });
   }
@@ -1194,15 +1224,7 @@ export class AiCornerWidget {
     const citations = msg.citations ?? [];
     const citeSlot = msgEl.querySelector<HTMLElement>('.ai-citations-slot');
     if (citeSlot && citations.length > 0) {
-      citeSlot.innerHTML = `<div class="ai-msg-citations">
-        <span class="ai-cite-label">参考页：</span>
-        ${citations
-          .map(
-            (c) =>
-              `<button type="button" class="ai-cite-btn" data-ai-doc="${escapeHtml(c.docId)}" data-ai-page="${c.pageNumber}">${escapeHtml(c.docName)} P${c.pageNumber}</button>`,
-          )
-          .join('')}
-      </div>`;
+      citeSlot.innerHTML = this.buildCitationsBarHtml(citations);
       this.bindCitationButtons(citeSlot);
     }
 

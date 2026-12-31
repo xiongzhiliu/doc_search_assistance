@@ -88,13 +88,18 @@ describe('自定义多照片文档创建、追加、文字更新与精确/语义
     expect(shannonRes.totalMatchedPages).toBe(1);
     expect(shannonRes.groups[0]?.hits[0]?.pageNumber).toBe(3);
 
-    // 4. 模拟关闭重开后，照片原图与检索索引完整恢复
+    // 4. 单文档级画质增强状态持久化（右键对单个文件开启画质增强）
+    await manager.setDocumentImageEnhance(doc.docId, true);
+    expect(manager.getDocById(doc.docId)?.imageEnhanceEnabled).toBe(true);
+
+    // 5. 模拟关闭重开后，照片原图、检索索引与单文档画质增强状态完整恢复
     resetDbConnectionForTests();
     const reopened = new LibraryManager();
     await reopened.restoreFromStorage();
     const restoredDoc = reopened.getDocById(doc.docId);
     expect(restoredDoc?.format).toBe('images');
     expect(restoredDoc?.pageCount).toBe(3);
+    expect(restoredDoc?.imageEnhanceEnabled).toBe(true);
     const restoredPage3 = reopened.getPageRecord(doc.docId, 3);
     expect(restoredPage3?.imageDataUrl).toBe('data:image/jpeg;base64,PHOTO_THREE');
     expect(restoredPage3?.displayText).toContain('香农信道容量');

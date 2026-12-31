@@ -1,5 +1,6 @@
 import type { AiContextPage } from '../ai/aiService';
 import { buildFileTree, type TreeNode } from '../core/fileTree';
+import { enhanceCanvas, enhanceImageDataUrl } from '../core/imageEnhance';
 import { findAllOccurrences } from '../core/searchEngine';
 import {
   DEFAULT_LIBRARY_ID,
@@ -135,6 +136,7 @@ export class UiController {
   private thumbObserver: IntersectionObserver | null = null;
   private renderSeqPrimary = 0;
   private renderSeqSecondary = 0;
+  private enhancedPhotoCache = new Map<string, string>();
 
   private root!: HTMLElement;
   private aiWidget!: AiCornerWidget;
@@ -481,6 +483,7 @@ export class UiController {
 
       <div id="thumb-hover-preview" class="thumb-hover-preview hidden"></div>
       <div id="reader-selection-popover" class="reader-selection-popover hidden"></div>
+      <div id="doc-context-menu" class="doc-context-menu hidden" role="menu"></div>
       <div id="ai-widget-root" class="ai-widget-root"></div>
       <div id="modal-root"></div>
       <div id="drop-overlay" class="drop-overlay hidden">松开鼠标导入文档（支持 PDF / PPTX / DOCX / TXT / MD）</div>
@@ -1013,6 +1016,204 @@ export class UiController {
 
     this.setupPaneResizers();
     this.setupReaderTextSelectionPopover();
+    this.setupDocContextMenuDismiss();
+  }
+
+  private setupDocContextMenuDismiss(): void {
+    document.addEventListener('pointerdown', (e) => {
+      const menu = this.root.querySelector<HTMLElement>('#doc-context-menu');
+      if (!menu || menu.classList.contains('hidden')) {
+        return;
+      }
+      const target = e.target as Node | null;
+      if (target && menu.contains(target)) {
+        return;
+      }
+      this.closeDocContextMenu();
+    });
+    window.addEventListener('resize', () => this.closeDocContextMenu());
+    document.addEventListener(
+      'scroll',
+      () => {
+        const menu = this.root.querySelector<HTMLElement>('#doc-context-menu');
+        if (menu && !menu.classList.contains('hidden')) {
+          this.closeDocContextMenu();
+        }
+      },
+      true,
+    );
+  }
+
+  private closeDocContextMenu(): void {
+    const menu = this.root.querySelector<HTMLElement>('#doc-context-menu');
+    if (menu) {
+      menu.classList.add('hidden');
+      menu.innerHTML = '';
+    }
+  }
+
+  private openDocContextMenu(doc: DocumentRecord, clientX: number, clientY: number): void {
+    const menu = this.qs<HTMLElement>('#doc-context-menu');
+    const fmt = doc.format ?? 'pdf';
+    const supportsEnhance = (fmt === 'pdf' || fmt === 'images') && doc.status !== 'error';
+    const enhActive = this.isDocEnhanceEnabled(doc);
+    const hasCustomOverride = doc.imageEnhanceEnabled !== undefined;
+    const targetPageForAi =
+      this.primaryReader.docId === doc.docId ? this.primaryReader.pageNumber : 1;
+
+    const items: string[] = [
+      `<div class="ctx-menu-header" title="${escapeHtml(doc.relativePath)}">${escapeHtml(doc.name)}</div>`,
+    ];
+
+    if (doc.status !== 'error') {
+      items.push(
+        `<button type="button" class="ctx-menu-item" data-ctx="open-primary">📖 在主阅读器打开</button>`,
+        `<button type="button" class="ctx-menu-item" data-ctx="open-secondary">◫ 在右侧对照栏打开</button>`,
+      );
+    }
+
+    if (supportsEnhance) {
+      items.push('<div class="ctx-menu-sep"></div>');
+      items.push(
+        `<button type="button" class="ctx-menu-item ctx-menu-accent" data-ctx="toggle-enhance">${
+          enhActive ? '↩ 关闭本文件画质增强' : '✨ 开启本文件画质增强（畸变纠正/去模糊）'
+        }</button>`,
+      );
+      if (hasCustomOverride) {
+        items.push(
+          `<button type="button" class="ctx-menu-item" data-ctx="reset-enhance">🔄 恢复跟随全局画质设置</button>`,
+        );
+      }
+      items.push(
+        `<button type="button" class="ctx-menu-item" data-ctx="cfg-enhance">⚙️ 配置画质增强参数…</button>`,
+        `<button type="button" class="ctx-menu-item" data-ctx="ocr-doc">🔍 对本文件执行离线 OCR 识别</button>`,
+      );
+    }
+
+    if (fmt === 'images' && doc.status !== 'error') {
+      items.push(
+        `<button type="button" class="ctx-menu-item" data-ctx="append-photos">📷 向本文件追加照片…</button>`,
+      );
+    }
+
+    if (doc.status !== 'error') {
+      items.push(
+        '<div class="ctx-menu-sep"></div>',
+        `<button type="button" class="ctx-menu-item" data-ctx="attach-ai">📎 附加第 ${targetPageForAi} 页给右下角助教</button>`,
+      );
+    }
+
+    items.push(
+      '<div class="ctx-menu-sep"></div>',
+      `<button type="button" class="ctx-menu-item" data-ctx="move-lib">📦 移动到其他资料库…</button>`,
+    );
+    if (doc.hasCachedBlob && doc.status !== 'error') {
+      items.push(
+        `<button type="button" class="ctx-menu-item" data-ctx="download">↓ 导出本地保存的副本</button>`,
+      );
+    }
+    items.push(
+      `<button type="button" class="ctx-menu-item ctx-menu-danger" data-ctx="delete">🗑 从资料库删除</button>`,
+    );
+
+    menu.innerHTML = items.join('');
+    menu.classList.remove('hidden');
+
+    const menuW = Math.max(220, menu.offsetWidth || 240);
+    const menuH = Math.max(120, menu.offsetHeight || 260);
+    const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, clientX));
+    const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, clientY));
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+
+    const act = (name: string): HTMLElement | null =>
+      menu.querySelector<HTMLElement>(`[data-ctx="${name}"]`);
+
+    act('open-primary')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      this.openPageInReader('primary', doc.docId, 1, []);
+      this.setMobilePane('reader');
+    });
+    act('open-secondary')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      if (!this.dualPaneEnabled) {
+        this.toggleDualPane();
+      }
+      this.openPageInReader('secondary', doc.docId, 1, []);
+    });
+    act('toggle-enhance')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      this.toggleDocImageEnhance(doc.docId);
+    });
+    act('reset-enhance')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      this.setDocImageEnhanceOverride(doc.docId, undefined);
+    });
+    act('cfg-enhance')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      void this.openSettingsModal('enhance');
+    });
+    act('ocr-doc')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      void this.library.runOcrOnSingleDocument(doc.docId).then((res) => {
+        this.showToast(res.message);
+        if (this.primaryReader.docId === doc.docId) {
+          this.renderedStageMeta.primary = {
+            docId: null,
+            mode: this.readerScrollMode,
+            zoomKey: '',
+          };
+          this.renderReaderPane('primary');
+        }
+      });
+    });
+    act('append-photos')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      void renderCustomPhotoDocModal(this.qs('#modal-root'), this.library, doc, {
+        onClose: () => this.closeModal(),
+        onCreated: (updatedDoc, msg) => {
+          this.closeModal();
+          this.showToast(msg);
+          this.renderedStageMeta.primary = {
+            docId: null,
+            mode: this.readerScrollMode,
+            zoomKey: '',
+          };
+          this.openPageInReader('primary', updatedDoc.docId, updatedDoc.pageCount, []);
+        },
+      });
+    });
+    act('attach-ai')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      void buildLibraryPageAttachment(this.library, doc.docId, targetPageForAi, true).then(
+        (att) => {
+          if (!att) {
+            this.showToast('未能生成该页附件。');
+            return;
+          }
+          this.aiWidget.attachPageAndOpen(att);
+          this.showToast(`已将「${doc.name} 第${targetPageForAi}页」附加给右下角助教。`);
+        },
+      );
+    });
+    act('move-lib')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      renderMoveDocsModal(this.qs('#modal-root'), this.library, [doc.docId], {
+        onClose: () => this.closeModal(),
+        onChanged: (msg) => {
+          this.scopedDocIds.delete(doc.docId);
+          this.showToast(msg);
+        },
+      });
+    });
+    act('download')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      void this.handleDownloadSavedDoc(doc);
+    });
+    act('delete')?.addEventListener('click', () => {
+      this.closeDocContextMenu();
+      void this.handleRemoveDoc(doc);
+    });
   }
 
   /**
@@ -1429,6 +1630,11 @@ export class UiController {
     }
 
     if (e.key === 'Escape') {
+      const ctxMenu = this.root.querySelector<HTMLElement>('#doc-context-menu');
+      if (ctxMenu && !ctxMenu.classList.contains('hidden')) {
+        this.closeDocContextMenu();
+        return;
+      }
       const modalRoot = this.qs<HTMLElement>('#modal-root');
       if (modalRoot.innerHTML.trim()) {
         this.closeModal();
@@ -1914,7 +2120,7 @@ export class UiController {
 
     const title = document.createElement('div');
     title.className = 'tree-file-name';
-    title.title = `${doc.relativePath}\nSHA-256: ${doc.contentHash.slice(0, 12)}`;
+    title.title = `${doc.relativePath}\nSHA-256: ${doc.contentHash.slice(0, 12)}\n提示：右键点击可单独开启画质增强、执行 OCR 或管理`;
     title.textContent = node.isDuplicateName ? doc.relativePath : doc.name;
 
     const meta = document.createElement('div');
@@ -1926,6 +2132,11 @@ export class UiController {
       const badges: string[] = [];
       badges.push(renderFormatBadge(doc.format));
       badges.push(`<span>${doc.pageCount} 页</span>`);
+      if (doc.imageEnhanceEnabled === true) {
+        badges.push(
+          '<span class="badge badge-enh-doc" title="已对该文件单独开启离线画质增强（右键可关闭）">✨ 画质增强</span>',
+        );
+      }
       if (doc.hasCachedBlob) {
         badges.push(
           '<span class="badge badge-ok" title="已持久化在浏览器本地，关闭重开无需重导">已保存</span>',
@@ -1975,6 +2186,11 @@ export class UiController {
     actions.appendChild(delBtn);
 
     row.append(dragHandle, cb, main, actions);
+    row.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.openDocContextMenu(doc, e.clientX, e.clientY);
+    });
     row.addEventListener('click', () => {
       if (doc.status !== 'error') {
         this.openPageInReader('primary', doc.docId, 1, []);
@@ -3113,6 +3329,91 @@ export class UiController {
     });
   }
 
+  private isDocEnhanceEnabled(doc: DocumentRecord | undefined): boolean {
+    if (!doc) {
+      return false;
+    }
+    if (doc.imageEnhanceEnabled !== undefined) {
+      return doc.imageEnhanceEnabled;
+    }
+    const enh = this.library.settings.imageEnhance;
+    return Boolean(enh.enabled && enh.autoApplyInReader);
+  }
+
+  private getEnhanceConfigFingerprint(): string {
+    const e = this.library.settings.imageEnhance;
+    return `${e.perspectiveAndDeskew ? 1 : 0}${e.deblur ? 1 : 0}${e.illuminationAndContrast ? 1 : 0}-${e.preset}`;
+  }
+
+  private setDocImageEnhanceOverride(docId: string, enabled: boolean | undefined): void {
+    const doc = this.library.getDocById(docId);
+    if (!doc) {
+      return;
+    }
+    void this.library.setDocumentImageEnhance(docId, enabled).then(() => {
+      if (this.primaryReader.docId === docId) {
+        this.renderedStageMeta.primary = { docId: null, mode: this.readerScrollMode, zoomKey: '' };
+        this.renderReaderPane('primary');
+      }
+      if (this.dualPaneEnabled && this.secondaryReader.docId === docId) {
+        this.renderedStageMeta.secondary = {
+          docId: null,
+          mode: this.readerScrollMode,
+          zoomKey: '',
+        };
+        this.renderReaderPane('secondary');
+      }
+      if (enabled === true) {
+        this.showToast(`已对「${doc.name}」单独开启离线画质增强（畸变纠正 + 去模糊）。`);
+      } else if (enabled === false) {
+        this.showToast(`已对「${doc.name}」关闭画质增强，恢复原始画面。`);
+      } else {
+        this.showToast(`「${doc.name}」已恢复跟随全局画质增强设置。`);
+      }
+    });
+  }
+
+  private toggleDocImageEnhance(docId: string): void {
+    const doc = this.library.getDocById(docId);
+    if (!doc) {
+      return;
+    }
+    const nextEnabled = !this.isDocEnhanceEnabled(doc);
+    this.setDocImageEnhanceOverride(docId, nextEnabled);
+  }
+
+  private applyEnhanceToScannedPdfCanvas(
+    canvas: HTMLCanvasElement,
+    docId: string,
+    pageNumber: number,
+  ): void {
+    const doc = this.library.getDocById(docId);
+    if (!doc || !this.isDocEnhanceEnabled(doc)) {
+      return;
+    }
+    // 若用户通过右键对该文件显式开启画质增强，则对所有页生效（兼容双层扫描 PDF）；
+    // 否则仅对无文字/OCR 扫描页生效，避免干扰普通电子版 PPT/PDF
+    if (doc.imageEnhanceEnabled !== true) {
+      const rec = this.library.getPageRecord(docId, pageNumber);
+      if (!rec || (rec.textSource !== 'none' && rec.textSource !== 'ocr')) {
+        return;
+      }
+    }
+    try {
+      const { canvas: outCanvas } = enhanceCanvas(canvas, this.library.settings.imageEnhance);
+      const ctx = canvas.getContext('2d');
+      if (ctx && outCanvas.width > 0 && outCanvas.height > 0) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(outCanvas, 0, 0, canvas.width, canvas.height);
+        ctx.restore();
+      }
+    } catch {
+      // 忽略异常以保留原始渲染画面
+    }
+  }
+
   private updateReaderPageNotice(
     slot: 'primary' | 'secondary',
     doc: DocumentRecord,
@@ -3124,6 +3425,20 @@ export class UiController {
     }
     const fmt = doc.format ?? 'pdf';
     const pageRec = this.library.getPageRecord(doc.docId, pageNumber);
+    const enhOn = this.isDocEnhanceEnabled(doc);
+    const enhBtnsHtml = `
+      <button class="btn btn-sm ${enhOn ? 'btn-active' : ''}" data-toggle-reader-enhance="1" type="button" title="针对当前文件单独开关画质增强（畸变纠正 + 去模糊）">${enhOn ? '✨ 本文件增强：开' : '✨ 增强本文件'}</button>
+      <button class="btn btn-sm btn-ghost" data-open-enhance-cfg="1" type="button" title="在设置中微调畸变纠正、去模糊与风格预设">⚙️ 调画质</button>
+    `;
+
+    const bindEnhanceNoticeBtns = (): void => {
+      noticeEl.querySelector('[data-toggle-reader-enhance]')?.addEventListener('click', () => {
+        this.toggleDocImageEnhance(doc.docId);
+      });
+      noticeEl.querySelector('[data-open-enhance-cfg]')?.addEventListener('click', () => {
+        void this.openSettingsModal('enhance');
+      });
+    };
 
     if (fmt === 'images') {
       noticeEl.classList.remove('hidden');
@@ -3136,10 +3451,12 @@ export class UiController {
       noticeEl.innerHTML = `
         <span>${escapeHtml(statusText)}</span>
         <span style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+          ${enhBtnsHtml}
           <button class="btn btn-sm btn-primary" data-inline-ocr="1" type="button">🔍 离线 OCR 识别本页</button>
           <button class="btn btn-sm" data-edit-page-text="1" type="button">✏️ 编辑检索文字</button>
         </span>
       `;
+      bindEnhanceNoticeBtns();
       noticeEl.querySelector('[data-inline-ocr]')?.addEventListener('click', () => {
         void this.library.runOcrOnPage(doc.docId, pageNumber).then((res) => {
           this.showToast(res.message);
@@ -3167,9 +3484,13 @@ export class UiController {
     if (pageRec && pageRec.textSource === 'none') {
       noticeEl.classList.remove('hidden');
       noticeEl.innerHTML = `
-        <span>第 ${pageNumber} 页无内嵌文字层（扫描/纯图页），可缩放阅读或执行本地离线 OCR 识别。</span>
-        <button class="btn btn-sm btn-primary" data-inline-ocr="1" type="button">🔍 离线 OCR 识别本页</button>
+        <span>第 ${pageNumber} 页无内嵌文字层（扫描/纯图页），可开启画质增强或执行离线 OCR 识别。</span>
+        <span style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+          ${enhBtnsHtml}
+          <button class="btn btn-sm btn-primary" data-inline-ocr="1" type="button">🔍 离线 OCR 识别本页</button>
+        </span>
       `;
+      bindEnhanceNoticeBtns();
       noticeEl.querySelector('[data-inline-ocr]')?.addEventListener('click', () => {
         void this.library.runOcrOnPage(doc.docId, pageNumber).then((res) => {
           this.showToast(res.message);
@@ -3180,7 +3501,22 @@ export class UiController {
       });
     } else if (pageRec && pageRec.textSource === 'ocr') {
       noticeEl.classList.remove('hidden');
-      noticeEl.textContent = `提示：第 ${pageNumber} 页文字来源为本地离线 OCR 识别（已支持搜索与高亮），公式符号请以原图为准。`;
+      noticeEl.innerHTML = `
+        <span>提示：第 ${pageNumber} 页为扫描/OCR 识别页（支持搜索、高亮与划词选中）。</span>
+        <span style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+          ${enhBtnsHtml}
+        </span>
+      `;
+      bindEnhanceNoticeBtns();
+    } else if (doc.imageEnhanceEnabled === true) {
+      noticeEl.classList.remove('hidden');
+      noticeEl.innerHTML = `
+        <span>已对本 PDF 单独开启离线画质增强（畸变纠正 + 去模糊 + 去阴影）。</span>
+        <span style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+          ${enhBtnsHtml}
+        </span>
+      `;
+      bindEnhanceNoticeBtns();
     } else {
       noticeEl.classList.add('hidden');
     }
@@ -3424,7 +3760,10 @@ export class UiController {
       if (rec?.imageDataUrl) {
         const img = document.createElement('img');
         img.className = 'photo-page-img';
-        img.src = rec.imageDataUrl;
+        const cacheKey = `${doc.docId}#${p}@${this.getEnhanceConfigFingerprint()}`;
+        const wantEnhance = this.isDocEnhanceEnabled(doc);
+        const cachedEnhanced = wantEnhance ? this.enhancedPhotoCache.get(cacheKey) : undefined;
+        img.src = cachedEnhanced ?? rec.imageDataUrl;
         img.alt = `${doc.name} 第 ${p} 页`;
         img.onload = () => {
           if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -3434,6 +3773,26 @@ export class UiController {
           }
         };
         wrapper.appendChild(img);
+
+        if (wantEnhance && !cachedEnhanced) {
+          const origUrl = rec.imageDataUrl;
+          void enhanceImageDataUrl(origUrl, this.library.settings.imageEnhance, 1800)
+            .then((res) => {
+              if (this.enhancedPhotoCache.size > 40) {
+                const firstKey = this.enhancedPhotoCache.keys().next().value;
+                if (firstKey) {
+                  this.enhancedPhotoCache.delete(firstKey);
+                }
+              }
+              this.enhancedPhotoCache.set(cacheKey, res.dataUrl);
+              if (this.isDocEnhanceEnabled(this.library.getDocById(doc.docId)) && img.isConnected) {
+                img.src = res.dataUrl;
+              }
+            })
+            .catch(() => {
+              // 忽略增强失败，保留原图
+            });
+        }
       }
 
       this.renderOcrSelectableLayer(textLayer, rec, targetWidthPx, estH);
@@ -3555,6 +3914,7 @@ export class UiController {
       if (!rendered || seq !== latestSeq) {
         return;
       }
+      this.applyEnhanceToScannedPdfCanvas(canvas, doc.docId, state.pageNumber);
       wrapperEl.style.width = `${rendered.cssWidth}px`;
       wrapperEl.style.height = `${rendered.cssHeight}px`;
       wrapperEl.style.setProperty('--scale-factor', String(scale));
@@ -3661,6 +4021,7 @@ export class UiController {
         if (!rendered || seq !== currSeq) {
           return;
         }
+        this.applyEnhanceToScannedPdfCanvas(canvasEl, doc.docId, pageNum);
         wrapperEl.style.width = `${rendered.cssWidth}px`;
         wrapperEl.style.height = `${rendered.cssHeight}px`;
         wrapperEl.style.setProperty('--scale-factor', String(scale));
@@ -3846,7 +4207,8 @@ export class UiController {
     void this.renderPdfCanvas(slot);
   }
 
-  private async openSettingsModal(initialTab: 'ai' | 'general' = 'ai'): Promise<void> {
+  private async openSettingsModal(initialTab: 'ai' | 'enhance' | 'general' = 'ai'): Promise<void> {
+    const prevEnhanceKey = `${this.library.settings.imageEnhance.enabled}-${this.library.settings.imageEnhance.autoApplyInReader}-${this.getEnhanceConfigFingerprint()}`;
     await renderSettingsModal(
       this.qs<HTMLElement>('#modal-root'),
       this.library,
@@ -3855,6 +4217,25 @@ export class UiController {
         onSaved: (msg) => {
           this.showToast(msg);
           this.aiWidget.syncFromState();
+          const nextEnhanceKey = `${this.library.settings.imageEnhance.enabled}-${this.library.settings.imageEnhance.autoApplyInReader}-${this.getEnhanceConfigFingerprint()}`;
+          if (nextEnhanceKey !== prevEnhanceKey) {
+            this.renderedStageMeta.primary = {
+              docId: null,
+              mode: this.readerScrollMode,
+              zoomKey: '',
+            };
+            this.renderedStageMeta.secondary = {
+              docId: null,
+              mode: this.readerScrollMode,
+              zoomKey: '',
+            };
+            if (this.primaryReader.docId) {
+              this.renderReaderPane('primary');
+            }
+            if (this.dualPaneEnabled && this.secondaryReader.docId) {
+              this.renderReaderPane('secondary');
+            }
+          }
         },
         onExportBookmarks: () => {
           this.exportBookmarksFile();

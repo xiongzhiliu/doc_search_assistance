@@ -1913,19 +1913,29 @@ body.is-resizing-nwse {
 
 .ai-msg-body {
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.65;
   color: var(--text-primary);
   overflow-wrap: anywhere;
 }
 
 .ai-md-p {
-  margin: 4px 0;
+  margin: 6px 0;
 }
 
-.ai-md-h3,
+.ai-md-h3 {
+  margin: 12px 0 6px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border-color);
+}
+
 .ai-md-h4 {
-  margin: 8px 0 4px;
+  margin: 10px 0 4px;
   font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .ai-code-block {
@@ -2787,6 +2797,23 @@ body.is-resizing-nwse {
   transition: opacity 0.15s ease;
 }
 
+.photo-enh-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 92px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgb(15 138 95 / 86%);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
 .photo-card-img-wrap:hover .photo-zoom-hint {
   opacity: 100%;
 }
@@ -3104,4 +3131,233 @@ body.is-resizing-nwse {
 
 .sel-pop-accent:hover {
   background: var(--accent-soft);
+}
+
+/* ==================== 左侧资料库单文件右键上下文菜单 & 画质增强标记 ==================== */
+.badge-enh-doc {
+  background: rgb(15 138 95 / 15%);
+  color: var(--success);
+}
+
+.doc-context-menu {
+  position: fixed;
+  z-index: 1050;
+  min-width: 230px;
+  max-width: 310px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ctx-menu-header {
+  padding: 5px 10px 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-color);
+  margin-bottom: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-menu-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ctx-menu-item:hover {
+  background: var(--bg-hover);
+}
+
+.ctx-menu-accent {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ctx-menu-accent:hover {
+  background: var(--accent-soft);
+}
+
+.ctx-menu-danger {
+  color: var(--danger);
+}
+
+.ctx-menu-danger:hover {
+  background: var(--danger-soft);
+}
+
+.ctx-menu-sep {
+  height: 1px;
+  background: var(--border-color);
+  margin: 3px 6px;
+}
+
+.doc-context-menu.hidden {
+  display: none;
+}
+
+/* ==================== 助教回复：LaTeX 数学公式、Markdown 表格/列表与折叠参考页 ==================== */
+.ai-md-hr {
+  border: none;
+  border-top: 1px solid var(--border-color);
+  margin: 10px 0;
+}
+
+.ai-md-quote {
+  margin: 7px 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 4px 4px 0;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.ai-md-list {
+  margin: 5px 0 7px;
+  padding-left: 19px;
+}
+
+.ai-md-list li {
+  margin: 3px 0;
+}
+
+.ai-math-block {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-color);
+  overflow-x: auto;
+  text-align: center;
+}
+
+.ai-math-inline {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 0 1px;
+}
+
+.ai-msg-body .katex {
+  font-size: 1.03em;
+}
+
+.ai-msg-body .katex-display {
+  margin: 0;
+}
+
+.ai-table-wrap {
+  margin: 8px 0;
+  overflow-x: auto;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+}
+
+.ai-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ai-md-table th,
+.ai-md-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-color);
+  border-right: 1px solid var(--border-color);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.ai-md-table th:last-child,
+.ai-md-table td:last-child {
+  border-right: none;
+}
+
+.ai-md-table tr:last-child td {
+  border-bottom: none;
+}
+
+.ai-md-table th {
+  background: var(--bg-subtle);
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.ai-md-table tbody tr:nth-child(even) {
+  background: rgb(148 163 184 / 7%);
+}
+
+.ai-cite-inline {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin: 0 2px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  vertical-align: baseline;
+  white-space: nowrap;
+}
+
+.ai-cite-footer-btn {
+  max-width: 168px;
+  gap: 4px;
+  padding: 2px 7px;
+}
+
+.ai-cite-docname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 118px;
+}
+
+.ai-cite-pnum {
+  flex-shrink: 0;
+  opacity: 85%;
+}
+
+.ai-cite-toggle-btn {
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ai-cite-toggle-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ai-cite-extra {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 4px;
+}
+
+.ai-cite-extra.hidden {
+  display: none;
 }

@@ -1,3 +1,4 @@
+import katex from 'katex';
 import type {
   AiChatMessage,
   AiCitation,
@@ -793,35 +794,143 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function renderLatexSafe(expr: string, displayMode: boolean): string {
+  const trimmed = expr.trim();
+  if (!trimmed) {
+    return '';
+  }
+  try {
+    const rendered = katex.renderToString(trimmed, {
+      displayMode,
+      throwOnError: false,
+      strict: 'ignore',
+      trust: false,
+    });
+    return displayMode
+      ? `<div class="ai-math-block">${rendered}</div>`
+      : `<span class="ai-math-inline">${rendered}</span>`;
+  } catch {
+    const safe = escapeHtml(trimmed);
+    return displayMode
+      ? `<div class="ai-math-block"><code>${safe}</code></div>`
+      : `<code class="ai-inline-code">${safe}</code>`;
+  }
+}
+
+function formatCompactCitationLabel(
+  docName: string,
+  pageNumber: number,
+  uniqueDocCount: number,
+): string {
+  if (uniqueDocCount <= 1) {
+    return `P${pageNumber}`;
+  }
+  const base = docName.replace(/\.(pdf|pptx?|docx?|txt|md)$/i, '').trim();
+  if (base.length <= 10) {
+    return `${base}·P${pageNumber}`;
+  }
+  // 优先取最后一个分段（例如 "无线传输技术与网络-4-OFDM" -> "4-OFDM"）
+  const segments = base.split(/[-_—\s]+/).filter(Boolean);
+  const tail = segments.length >= 2 ? segments.slice(-2).join('-') : base.slice(0, 8);
+  const shortName = tail.length <= 11 ? tail : `${base.slice(0, 8)}…`;
+  return `${shortName}·P${pageNumber}`;
+}
+
+function splitMarkdownTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) {
+    s = s.slice(1);
+  }
+  if (s.endsWith('|')) {
+    s = s.slice(0, -1);
+  }
+  return s.split('|').map((cell) => cell.trim());
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') || !trimmed.includes('-')) {
+    return false;
+  }
+  const cells = splitMarkdownTableRow(trimmed);
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function isMarkdownTableLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) {
+    return false;
+  }
+  return splitMarkdownTableRow(trimmed).length >= 2;
+}
+
 /**
- * 将 AI 回复的轻量 Markdown 安全渲染为 HTML，并将引用标记 [文档名 第X页] 转为可点击跳转按钮。
+ * 将 AI 回复的 Markdown + LaTeX（块级 $$...$$ / \[...\] 与行内 $...$ / \(...\)）+ 表格 + 列表安全渲染为易读 HTML，
+ * 并将引用标记 [文档名 第X页] 转为紧凑可点击角标按钮。
  */
 export function renderAiMarkdownToSafeHtml(
   markdown: string,
   citations: readonly AiCitation[] = [],
 ): string {
-  const escaped = escapeHtml(markdown);
+  const blockPlaceholders: string[] = [];
+  const inlinePlaceholders: string[] = [];
 
-  // 提取代码块占位，避免内部被行内规则破坏
-  const codeBlocks: string[] = [];
-  let html = escaped.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_m, _lang: string, code: string) => {
-    const idx = codeBlocks.length;
-    codeBlocks.push(`<pre class="ai-code-block"><code>${code.trimEnd()}</code></pre>`);
-    return `@@CODEBLOCK_${idx}@@`;
-  });
+  const putBlock = (html: string): string => {
+    const idx = blockPlaceholders.length;
+    blockPlaceholders.push(html);
+    return `\n@@AIBLOCK_${idx}@@\n`;
+  };
+  const putInline = (html: string): string => {
+    const idx = inlinePlaceholders.length;
+    inlinePlaceholders.push(html);
+    return `@@AIINLINE_${idx}@@`;
+  };
 
-  // 行内代码
-  html = html.replace(/`([^`\n]+)`/g, '<code class="ai-inline-code">$1</code>');
-  // 标题
-  html = html.replace(/^###\s+(.+)$/gm, '<h4 class="ai-md-h4">$1</h4>');
-  html = html.replace(/^##\s+(.+)$/gm, '<h3 class="ai-md-h3">$1</h3>');
-  // 粗体
-  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  // 1. 提取代码块（防内部公式/Markdown 误解析）
+  let work = markdown.replace(/\r\n?/g, '\n');
+  work = work.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_m, _lang: string, code: string) =>
+    putBlock(`<pre class="ai-code-block"><code>${escapeHtml(code.trimEnd())}</code></pre>`),
+  );
 
-  // 将 [文件名 第X页] 转为可点击引用按钮（匹配已知 citations）
-  html = html.replace(
-    /\[([^\]]+?)\s+第\s*(\d+)\s*页\]/g,
-    (full, rawName: string, pageStr: string) => {
+  // 2. 提取行内代码
+  work = work.replace(/`([^`\n]+)`/g, (_m, code: string) =>
+    putInline(`<code class="ai-inline-code">${escapeHtml(code)}</code>`),
+  );
+
+  // 3. 提取块级 LaTeX：$$...$$ 与 \[...\]
+  work = work.replace(/\$\$([\s\S]+?)\$\$/g, (_m, expr: string) =>
+    putBlock(renderLatexSafe(expr, true)),
+  );
+  work = work.replace(/\\\[([\s\S]+?)\\\]/g, (_m, expr: string) =>
+    putBlock(renderLatexSafe(expr, true)),
+  );
+
+  // 4. 提取行内 LaTeX：\(...\) 与 $...$（避开纯货币金额如 $100）
+  work = work.replace(/\\\(([\s\S]+?)\\\)/g, (_m, expr: string) =>
+    putInline(renderLatexSafe(expr, false)),
+  );
+  work = work.replace(
+    /(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)/g,
+    (full, pre: string, expr: string) => {
+      if (/^\d+(?:[.,]\d+)?$/.test(expr.trim())) {
+        return full;
+      }
+      return `${pre}${putInline(renderLatexSafe(expr, false))}`;
+    },
+  );
+
+  // 5. 转义剩余普通文本 HTML（防 XSS）
+  const escaped = escapeHtml(work);
+
+  const uniqueDocCount = new Set(citations.map((c) => c.docId)).size;
+
+  const formatInline = (text: string): string => {
+    let s = text;
+    // 粗体与斜体
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+    // 将 [文件名 第X页] 转为紧凑可点击角标按钮
+    s = s.replace(/\[([^\]]+?)\s+第\s*(\d+)\s*页\]/g, (full, rawName: string, pageStr: string) => {
       const pageNum = Number(pageStr);
       const matched = citations.find(
         (c) =>
@@ -831,34 +940,157 @@ export function renderAiMarkdownToSafeHtml(
             rawName.includes(c.docName.replace(/\.(pdf|pptx?|docx?|txt|md)$/i, ''))),
       );
       if (!matched) {
-        return `<span class="ai-cite-static">${full}</span>`;
+        return `<span class="ai-cite-static" title="${full}">P${pageNum}</span>`;
       }
-      return `<button type="button" class="ai-cite-btn" data-ai-doc="${escapeHtml(matched.docId)}" data-ai-page="${matched.pageNumber}" title="点击跳转至原页">${escapeHtml(matched.docName)} · 第${matched.pageNumber}页</button>`;
-    },
-  );
+      const compactLabel = formatCompactCitationLabel(
+        matched.docName,
+        matched.pageNumber,
+        uniqueDocCount,
+      );
+      return `<button type="button" class="ai-cite-btn ai-cite-inline" data-ai-doc="${escapeHtml(matched.docId)}" data-ai-page="${matched.pageNumber}" title="点击跳转至：${escapeHtml(matched.docName)} 第${matched.pageNumber}页">${escapeHtml(compactLabel)}</button>`;
+    });
+    return s;
+  };
 
-  // 段落与换行
-  const blocks = html.split(/\n{2,}/);
-  html = blocks
-    .map((block) => {
-      const trimmed = block.trim();
-      if (!trimmed) {
-        return '';
+  // 6. 逐行解析块级 Markdown（表格、标题、列表、引用、分割线、段落）
+  const lines = escaped.split('\n');
+  const outBlocks: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const rawLine = lines[i] ?? '';
+    const trimmed = rawLine.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // 独立块级占位符（代码块或块级公式）
+    if (/^@@AIBLOCK_\d+@@$/.test(trimmed)) {
+      outBlocks.push(trimmed);
+      i += 1;
+      continue;
+    }
+
+    // 分割线
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      outBlocks.push('<hr class="ai-md-hr" />');
+      i += 1;
+      continue;
+    }
+
+    // 标题 # ~ ####
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const level = headingMatch[1]?.length ?? 3;
+      const headingText = headingMatch[2] ?? '';
+      const tag = level <= 2 ? 'h3' : 'h4';
+      const cls = level <= 2 ? 'ai-md-h3' : 'ai-md-h4';
+      outBlocks.push(`<${tag} class="${cls}">${formatInline(headingText)}</${tag}>`);
+      i += 1;
+      continue;
+    }
+
+    // Markdown 表格（支持标准带分隔行表格，以及流式场景连续 | 行）
+    const nextLine = lines[i + 1] ?? '';
+    if (isMarkdownTableLine(trimmed) && isMarkdownTableSeparator(nextLine)) {
+      const headerCells = splitMarkdownTableRow(trimmed);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && isMarkdownTableLine((lines[i] ?? '').trim())) {
+        bodyRows.push(splitMarkdownTableRow(lines[i] ?? ''));
+        i += 1;
       }
+      const thead = `<thead><tr>${headerCells.map((c) => `<th>${formatInline(c)}</th>`).join('')}</tr></thead>`;
+      const tbody =
+        bodyRows.length > 0
+          ? `<tbody>${bodyRows
+              .map(
+                (row) =>
+                  `<tr>${headerCells
+                    .map((_h, ci) => `<td>${formatInline(row[ci] ?? '')}</td>`)
+                    .join('')}</tr>`,
+              )
+              .join('')}</tbody>`
+          : '';
+      outBlocks.push(
+        `<div class="ai-table-wrap"><table class="ai-md-table">${thead}${tbody}</table></div>`,
+      );
+      continue;
+    }
+
+    // 引用块 >
+    if (/^&gt;\s?/.test(trimmed)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^&gt;\s?/.test((lines[i] ?? '').trim())) {
+        quoteLines.push((lines[i] ?? '').trim().replace(/^&gt;\s?/, ''));
+        i += 1;
+      }
+      outBlocks.push(
+        `<blockquote class="ai-md-quote">${quoteLines.map((ql) => formatInline(ql)).join('<br />')}</blockquote>`,
+      );
+      continue;
+    }
+
+    // 无序列表 - / * / •
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const listItems: string[] = [];
+      while (i < lines.length && /^[-*•]\s+/.test((lines[i] ?? '').trim())) {
+        listItems.push((lines[i] ?? '').trim().replace(/^[-*•]\s+/, ''));
+        i += 1;
+      }
+      outBlocks.push(
+        `<ul class="ai-md-list">${listItems.map((li) => `<li>${formatInline(li)}</li>`).join('')}</ul>`,
+      );
+      continue;
+    }
+
+    // 有序列表 1. / 2.
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const listItems: string[] = [];
+      while (i < lines.length && /^\d+[.)]\s+/.test((lines[i] ?? '').trim())) {
+        listItems.push((lines[i] ?? '').trim().replace(/^\d+[.)]\s+/, ''));
+        i += 1;
+      }
+      outBlocks.push(
+        `<ol class="ai-md-list">${listItems.map((li) => `<li>${formatInline(li)}</li>`).join('')}</ol>`,
+      );
+      continue;
+    }
+
+    // 普通段落（合并到下一个空行或块级语法起始前）
+    const paraLines: string[] = [];
+    while (i < lines.length) {
+      const cur = (lines[i] ?? '').trim();
       if (
-        trimmed.startsWith('<h3') ||
-        trimmed.startsWith('<h4') ||
-        trimmed.startsWith('@@CODEBLOCK_')
+        !cur ||
+        /^@@AIBLOCK_\d+@@$/.test(cur) ||
+        /^#{1,4}\s+/.test(cur) ||
+        /^(?:-{3,}|\*{3,}|_{3,})$/.test(cur) ||
+        /^&gt;\s?/.test(cur) ||
+        /^[-*•]\s+/.test(cur) ||
+        /^\d+[.)]\s+/.test(cur) ||
+        (isMarkdownTableLine(cur) && isMarkdownTableSeparator(lines[i + 1] ?? ''))
       ) {
-        return trimmed;
+        break;
       }
-      return `<p class="ai-md-p">${trimmed.replace(/\n/g, '<br />')}</p>`;
-    })
-    .join('');
+      paraLines.push(formatInline(cur));
+      i += 1;
+    }
+    if (paraLines.length > 0) {
+      outBlocks.push(`<p class="ai-md-p">${paraLines.join('<br />')}</p>`);
+    }
+  }
 
-  // 还原代码块
-  html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_m, idxStr: string) => {
-    return codeBlocks[Number(idxStr)] ?? '';
+  let html = outBlocks.join('');
+
+  // 7. 还原行内与块级占位符
+  html = html.replace(/@@AIINLINE_(\d+)@@/g, (_m, idxStr: string) => {
+    return inlinePlaceholders[Number(idxStr)] ?? '';
+  });
+  html = html.replace(/@@AIBLOCK_(\d+)@@/g, (_m, idxStr: string) => {
+    return blockPlaceholders[Number(idxStr)] ?? '';
   });
 
   return html;

@@ -1,6 +1,6 @@
 {
   "name": "offline-pdf-search",
-  "version": "2.5.0",
+  "version": "2.6.2",
   "private": true,
   "description": "中文离线 PDF 检索工具 — 面向开卷考试的本地零联网全文检索与原页阅读器",
   "type": "module",
@@ -31,7 +31,7 @@
     "productName": "中文离线PDF检索工具",
     "asar": true,
     "directories": {
-      "output": "release/desktop-v2.5.0",
+      "output": "release/desktop-v2.6.2",
       "buildResources": "build"
     },
     "files": [
@@ -64,6 +64,7 @@
     "@tesseract.js-data/eng": "^1.0.0",
     "idb": "^8.0.2",
     "jszip": "^3.10.2",
+    "katex": "^0.19.6",
     "mammoth": "^1.13.1",
     "pdfjs-dist": "^4.10.38",
     "tesseract.js": "^7.0.0"
@@ -71,6 +72,7 @@
   "devDependencies": {
     "@eslint/js": "^9.20.0",
     "@pdf-lib/fontkit": "^1.1.1",
+    "@types/katex": "^0.16.8",
     "@types/node": "^26.6.12",
     "electron": "^45.8.1",
     "electron-builder": "^26.18.0",

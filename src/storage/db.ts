@@ -7,6 +7,7 @@ import {
   type AppSettings,
   type BookmarkRecord,
   type DocumentRecord,
+  type ImageEnhanceConfig,
   type LibraryRecord,
   type PageIndexRecord,
   type SearchHistoryRecord,
@@ -119,11 +120,22 @@ export function createDefaultAiProfile(ai: AiConfig = DEFAULT_AI_CONFIG): AiProv
   };
 }
 
+export const DEFAULT_IMAGE_ENHANCE_CONFIG: ImageEnhanceConfig = {
+  enabled: false,
+  perspectiveAndDeskew: true,
+  deblur: true,
+  illuminationAndContrast: true,
+  preset: 'natural',
+  autoApplyOnPhotoImport: true,
+  autoApplyInReader: true,
+};
+
 export const DEFAULT_SETTINGS: AppSettings = {
   ocrEnabled: false,
   cacheBlobsForOfflineRestart: true,
   theme: 'light',
   defaultSearchMode: 'hybrid',
+  imageEnhance: { ...DEFAULT_IMAGE_ENHANCE_CONFIG },
   ai: { ...DEFAULT_AI_CONFIG },
   aiProfiles: [createDefaultAiProfile(DEFAULT_AI_CONFIG)],
   activeAiProfileId: 'profile-default',
@@ -464,9 +476,15 @@ function normalizeLoadedSettings(stored: Partial<AppSettings>): AppSettings {
       ? stored.activeAiProfileId
       : (profiles[0]?.id ?? 'profile-default');
 
+  const imageEnhance: ImageEnhanceConfig = {
+    ...DEFAULT_IMAGE_ENHANCE_CONFIG,
+    ...(stored.imageEnhance ?? {}),
+  };
+
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
+    imageEnhance,
     ai,
     aiProfiles: profiles,
     activeAiProfileId: activeId,

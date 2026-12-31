@@ -1,5 +1,10 @@
 import { fetchAvailableModels, normalizeApiBaseUrl } from '../ai/aiService';
-import type { AiPresetMode, AiProviderProfile, SearchMode } from '../core/types';
+import type {
+  AiPresetMode,
+  AiProviderProfile,
+  ImageEnhancePreset,
+  SearchMode,
+} from '../core/types';
 import { requestPersistentStorage } from '../storage/db';
 import type { LibraryManager } from './libraryManager';
 
@@ -43,14 +48,14 @@ export async function renderSettingsModal(
   modalRoot: HTMLElement,
   library: LibraryManager,
   callbacks: SettingsModalCallbacks,
-  initialTab: 'ai' | 'general' = 'ai',
+  initialTab: 'ai' | 'enhance' | 'general' = 'ai',
 ): Promise<void> {
   const storageInfo = await library.getStorageStatus();
   const desktopBridge = getDesktopBridge();
   const desktopStorage = desktopBridge?.getStorageInfo
     ? await desktopBridge.getStorageInfo().catch(() => null)
     : null;
-  let currentTab: 'ai' | 'general' = initialTab;
+  let currentTab: 'ai' | 'enhance' | 'general' = initialTab;
 
   // 本地草稿副本，支持在弹窗内自由切换/新增/保存多套配置方案
   let profiles: AiProviderProfile[] = library.settings.aiProfiles.map((p) => ({
@@ -145,12 +150,34 @@ export async function renderSettingsModal(
     const defaultSearchMode = (modalRoot.querySelector<HTMLSelectElement>('#set-default-mode')
       ?.value ?? library.settings.defaultSearchMode) as SearchMode;
 
+    const enh = library.settings.imageEnhance;
+    const nextImageEnhance = {
+      enabled: modalRoot.querySelector<HTMLInputElement>('#enh-enabled')?.checked ?? enh.enabled,
+      perspectiveAndDeskew:
+        modalRoot.querySelector<HTMLInputElement>('#enh-perspective')?.checked ??
+        enh.perspectiveAndDeskew,
+      deblur: modalRoot.querySelector<HTMLInputElement>('#enh-deblur')?.checked ?? enh.deblur,
+      illuminationAndContrast:
+        modalRoot.querySelector<HTMLInputElement>('#enh-illum')?.checked ??
+        enh.illuminationAndContrast,
+      preset: (modalRoot.querySelector<HTMLSelectElement>('#enh-preset')?.value ??
+        enh.preset) as ImageEnhancePreset,
+      autoApplyOnPhotoImport:
+        modalRoot.querySelector<HTMLInputElement>('#enh-auto-import')?.checked ??
+        enh.autoApplyOnPhotoImport,
+      autoApplyInReader:
+        modalRoot.querySelector<HTMLInputElement>('#enh-auto-reader')?.checked ??
+        enh.autoApplyInReader,
+    };
+
     await library.updateSettings({
       cacheBlobsForOfflineRestart,
       defaultSearchMode,
+      imageEnhance: nextImageEnhance,
       aiProfiles: profiles.map((p) => ({ ...p, availableModels: [...p.availableModels] })),
       activeAiProfileId: prof.id,
       ai: {
+        ...library.settings.ai,
         apiBaseUrl: prof.apiBaseUrl,
         apiKey: prof.apiKey,
         selectedModel: prof.selectedModel,
@@ -208,6 +235,7 @@ export async function renderSettingsModal(
 
           <div class="settings-tabs">
             <button type="button" class="tab-btn ${currentTab === 'ai' ? 'active' : ''}" data-stab="ai">🤖 模型路由与保存方案</button>
+            <button type="button" class="tab-btn ${currentTab === 'enhance' ? 'active' : ''}" data-stab="enhance">✨ 照片/扫描画质增强</button>
             <button type="button" class="tab-btn ${currentTab === 'general' ? 'active' : ''}" data-stab="general">💾 本地数据与检索设置</button>
           </div>
 
@@ -349,6 +377,67 @@ export async function renderSettingsModal(
             </div>
           </div>
 
+          <div class="${currentTab === 'enhance' ? '' : 'hidden'}" id="settings-pane-enhance">
+            <div class="storage-card">
+              <div class="storage-card-row">
+                <strong>照片与扫描文档离线画质增强引擎</strong>
+                <span class="badge ${library.settings.imageEnhance.enabled ? 'badge-ok' : 'badge-info'}">
+                  ${library.settings.imageEnhance.enabled ? '已开启' : '未开启'}
+                </span>
+              </div>
+              <div class="storage-card-meta">
+                100% 本机离线像素算法，无需联网。可自动对手机拍摄的讲义/板书/错题照片或倾斜模糊的扫描 PDF 页面执行<strong>畸变纠正（透视拉正 + 倾角拉直）、去模糊锐化与去阴影提亮</strong>，同时显著提升离线 OCR 识别准确率。
+              </div>
+              <div class="form-field" style="margin: 6px 0 0;">
+                <label class="checkbox-label">
+                  <input id="enh-enabled" type="checkbox" ${library.settings.imageEnhance.enabled ? 'checked' : ''} />
+                  <span><strong>启用画质增强总开关</strong></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <span class="form-label">增强能力细项</span>
+              <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px;">
+                <label class="checkbox-label">
+                  <input id="enh-perspective" type="checkbox" ${library.settings.imageEnhance.perspectiveAndDeskew ? 'checked' : ''} />
+                  <span><strong>📐 畸变纠正</strong>：自动检测纸张/屏幕四边形边缘执行透视拉正，并对歪斜文字行执行 ±7° 倾角纠偏</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="enh-deblur" type="checkbox" ${library.settings.imageEnhance.deblur ? 'checked' : ''} />
+                  <span><strong>✨ 去模糊锐化</strong>：多尺度反锐化掩膜（仅锐化真实笔画边缘，保留原图色彩且抑制纸纹噪点）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="enh-illum" type="checkbox" ${library.settings.imageEnhance.illuminationAndContrast ? 'checked' : ''} />
+                  <span><strong>💡 去阴影与光照均衡</strong>：消除拍照暗角/手机阴影，智能区分浅色纸张与深色黑板提升对比度</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="enh-preset">增强风格预设</label>
+              <select id="enh-preset" class="form-input">
+                <option value="natural" ${library.settings.imageEnhance.preset === 'natural' ? 'selected' : ''}>自然清晰（推荐：保留彩色课件与黑板原貌，不误漂白）</option>
+                <option value="scan-white" ${library.settings.imageEnhance.preset === 'scan-white' ? 'selected' : ''}>白底文档扫描件（强力去阴影漂白白底 + 黑字加浓，适合拍纸质试卷/课本）</option>
+                <option value="strong-deblur" ${library.settings.imageEnhance.preset === 'strong-deblur' ? 'selected' : ''}>强力去模糊（适合明显手抖、对焦发虚或远距拍摄的照片）</option>
+              </select>
+            </div>
+
+            <div class="form-field">
+              <span class="form-label">自动生效场景</span>
+              <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px;">
+                <label class="checkbox-label">
+                  <input id="enh-auto-import" type="checkbox" ${library.settings.imageEnhance.autoApplyOnPhotoImport ? 'checked' : ''} />
+                  <span>在「📷 照片建文档」导入照片时，默认自动应用画质增强（可随时预览对比或还原原图）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="enh-auto-reader" type="checkbox" ${library.settings.imageEnhance.autoApplyInReader ? 'checked' : ''} />
+                  <span>在右侧阅读器查看无文字扫描 PDF 页与照片页时，自动开启画质增强显示（并优先用增强图执行离线 OCR）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
           <div class="${currentTab === 'general' ? '' : 'hidden'}" id="settings-pane-general">
             <div class="storage-card">
               <div class="storage-card-row">
@@ -437,7 +526,7 @@ export async function renderSettingsModal(
 
     modalRoot.querySelectorAll<HTMLButtonElement>('[data-stab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.stab as 'ai' | 'general' | undefined;
+        const next = btn.dataset.stab as 'ai' | 'enhance' | 'general' | undefined;
         if (next && next !== currentTab) {
           currentTab = next;
           modalRoot.querySelectorAll('[data-stab]').forEach((b) => {
@@ -446,6 +535,9 @@ export async function renderSettingsModal(
           modalRoot
             .querySelector('#settings-pane-ai')
             ?.classList.toggle('hidden', currentTab !== 'ai');
+          modalRoot
+            .querySelector('#settings-pane-enhance')
+            ?.classList.toggle('hidden', currentTab !== 'enhance');
           modalRoot
             .querySelector('#settings-pane-general')
             ?.classList.toggle('hidden', currentTab !== 'general');

@@ -1,3 +1,4 @@
+import 'katex/dist/katex.min.css';
 import './styles/main.css';
 import { LibraryManager } from './app/libraryManager';
 import { UiController } from './app/uiController';

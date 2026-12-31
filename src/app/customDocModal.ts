@@ -1,3 +1,4 @@
+import { enhanceImageDataUrl, formatEnhanceStatsLabel } from '../core/imageEnhance';
 import type { DocumentRecord } from '../core/types';
 import { checkOfflineOcrPack } from '../ocr/ocrService';
 import type { LibraryManager } from './libraryManager';
@@ -16,9 +17,21 @@ const naturalNameCollator = new Intl.Collator('zh-CN', { numeric: true, sensitiv
 interface DraftPhotoItem {
   id: string;
   name: string;
-  dataUrl: string;
-  aspectRatio: number;
+  originalDataUrl: string;
+  originalAspectRatio: number;
+  enhancedDataUrl?: string;
+  enhancedAspectRatio?: number;
+  enhanceSummary?: string;
+  useEnhanced: boolean;
   manualNote: string;
+}
+
+function getItemActiveDataUrl(it: DraftPhotoItem): string {
+  return it.useEnhanced && it.enhancedDataUrl ? it.enhancedDataUrl : it.originalDataUrl;
+}
+
+function getItemActiveAspectRatio(it: DraftPhotoItem): number {
+  return it.useEnhanced && it.enhancedAspectRatio ? it.enhancedAspectRatio : it.originalAspectRatio;
 }
 
 type PhotoPreviewMode = 'grid' | 'large' | 'list';
@@ -97,11 +110,29 @@ export async function renderCustomPhotoDocModal(
 
   let draftName = appendTargetDoc?.name ?? '';
   let runOcr = ocrAvail.available;
+  let autoEnhance =
+    library.settings.imageEnhance.enabled && library.settings.imageEnhance.autoApplyOnPhotoImport;
   let previewMode: PhotoPreviewMode = 'grid';
   let items: DraftPhotoItem[] = [];
   let isSaving = false;
+  let isEnhancing = false;
   let draggedPhotoId: string | null = null;
   let lightboxIndex: number | null = null;
+
+  const enhanceSingleItem = async (item: DraftPhotoItem): Promise<void> => {
+    const cfg = library.settings.imageEnhance;
+    const activeCfg = {
+      perspectiveAndDeskew: cfg.perspectiveAndDeskew,
+      deblur: cfg.deblur,
+      illuminationAndContrast: cfg.illuminationAndContrast,
+      preset: cfg.preset,
+    };
+    const res = await enhanceImageDataUrl(item.originalDataUrl, activeCfg, 1800);
+    item.enhancedDataUrl = res.dataUrl;
+    item.enhancedAspectRatio = res.aspectRatio;
+    item.enhanceSummary = formatEnhanceStatsLabel(res.stats);
+    item.useEnhanced = true;
+  };
 
   const moveItemToIndex = (fromIdx: number, toIdx: number): void => {
     if (
@@ -129,13 +160,22 @@ export async function renderCustomPhotoDocModal(
     for (const file of sorted) {
       try {
         const res = await compressPhotoForLibrary(file);
-        items.push({
+        const draft: DraftPhotoItem = {
           id: `ph-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           name: file.name || `照片 ${items.length + 1}`,
-          dataUrl: res.dataUrl,
-          aspectRatio: res.aspectRatio,
+          originalDataUrl: res.dataUrl,
+          originalAspectRatio: res.aspectRatio,
+          useEnhanced: false,
           manualNote: '',
-        });
+        };
+        if (autoEnhance) {
+          try {
+            await enhanceSingleItem(draft);
+          } catch {
+            draft.useEnhanced = false;
+          }
+        }
+        items.push(draft);
       } catch {
         // 跳过损坏图片
       }
@@ -223,6 +263,7 @@ export async function renderCustomPhotoDocModal(
     }
 
     host.classList.remove('hidden');
+    const lbImgUrl = getItemActiveDataUrl(item);
     host.innerHTML = `
       <div class="photo-lightbox-backdrop" id="photo-lightbox-bg">
         <div class="photo-lightbox-dialog">
@@ -230,8 +271,12 @@ export async function renderCustomPhotoDocModal(
             <div class="photo-lightbox-title">
               <span class="badge badge-info">第 ${idx + 1} / ${items.length} 页</span>
               <strong>${escapeHtml(item.name)}</strong>
+              ${item.useEnhanced && item.enhanceSummary ? `<span class="badge badge-ok">✨ ${escapeHtml(item.enhanceSummary)}</span>` : ''}
             </div>
             <div class="photo-lightbox-actions">
+              <button type="button" class="btn btn-sm ${item.useEnhanced ? 'btn-active' : ''}" id="lb-toggle-enhance" ${isEnhancing ? 'disabled' : ''} title="一键对比画质增强（畸变纠正 + 去模糊）与原图">
+                ${isEnhancing ? '增强中…' : item.useEnhanced ? '↩ 对比原图' : '✨ 画质增强'}
+              </button>
               <button type="button" class="btn btn-sm" id="lb-prev" ${idx === 0 ? 'disabled' : ''} title="快捷键 ←">← 上一张</button>
               <button type="button" class="btn btn-sm" id="lb-next" ${idx >= items.length - 1 ? 'disabled' : ''} title="快捷键 →">下一张 →</button>
               <button type="button" class="btn btn-sm" id="lb-move-left" ${idx === 0 ? 'disabled' : ''} title="将当前照片往前排一页">⬅️ 页序前移</button>
@@ -242,7 +287,7 @@ export async function renderCustomPhotoDocModal(
           </div>
 
           <div class="photo-lightbox-stage">
-            <img class="photo-lightbox-img" src="${item.dataUrl}" alt="${escapeHtml(item.name)}" />
+            <img class="photo-lightbox-img" src="${lbImgUrl}" alt="${escapeHtml(item.name)}" />
           </div>
 
           <div class="photo-lightbox-footer">
@@ -267,6 +312,25 @@ export async function renderCustomPhotoDocModal(
       if (e.target === e.currentTarget) {
         lightboxIndex = null;
         renderLightbox();
+      }
+    });
+    host.querySelector('#lb-toggle-enhance')?.addEventListener('click', () => {
+      if (isEnhancing) {
+        return;
+      }
+      if (item.useEnhanced) {
+        item.useEnhanced = false;
+        render();
+      } else if (item.enhancedDataUrl) {
+        item.useEnhanced = true;
+        render();
+      } else {
+        isEnhancing = true;
+        renderLightbox();
+        void enhanceSingleItem(item).finally(() => {
+          isEnhancing = false;
+          render();
+        });
       }
     });
     host.querySelector('#lb-prev')?.addEventListener('click', () => {
@@ -345,6 +409,7 @@ export async function renderCustomPhotoDocModal(
                   </label>
                   <span class="photo-card-name" title="${escapeHtml(it.name)}">${escapeHtml(it.name)}</span>
                   <div class="photo-card-ops">
+                    <button type="button" class="btn btn-sm btn-ghost ${it.useEnhanced ? 'btn-active' : ''}" data-toggle-enh-idx="${idx}" title="${it.useEnhanced ? `已增强（${escapeHtml(it.enhanceSummary ?? '')}），点击还原原图` : '对该照片执行画质增强（畸变纠正 + 去模糊）'}">${it.useEnhanced ? '✨' : '🪄'}</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-zoom-idx="${idx}" title="全屏高清大图预览">🔍</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-move-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="前移一页">${previewMode === 'grid' ? '←' : '↑'}</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-move-down="${idx}" ${idx === items.length - 1 ? 'disabled' : ''} title="后移一页">${previewMode === 'grid' ? '→' : '↓'}</button>
@@ -352,8 +417,9 @@ export async function renderCustomPhotoDocModal(
                   </div>
                 </div>
                 <div class="photo-card-body">
-                  <div class="photo-card-img-wrap" data-zoom-idx="${idx}" title="点击全屏高清查看（支持 ← / → 键切换并排序）">
-                    <img class="photo-card-img" src="${it.dataUrl}" alt="${escapeHtml(it.name)}" />
+                  <div class="photo-card-img-wrap" data-zoom-idx="${idx}" title="点击全屏高清查看（支持 ← / → 键切换、对比原图并排序）">
+                    <img class="photo-card-img" src="${getItemActiveDataUrl(it)}" alt="${escapeHtml(it.name)}" />
+                    ${it.useEnhanced && it.enhanceSummary ? `<span class="photo-enh-badge">✨ ${escapeHtml(it.enhanceSummary)}</span>` : ''}
                     <span class="photo-zoom-hint">点击放大查看</span>
                   </div>
                   <input
@@ -404,6 +470,8 @@ export async function renderCustomPhotoDocModal(
                 items.length > 0
                   ? `
                   <div class="photo-toolbar-right">
+                    <button id="btn-enhance-all" class="btn btn-sm" type="button" ${isEnhancing ? 'disabled' : ''} title="对全部照片执行畸变纠正 + 去模糊 + 去阴影画质增强（可随时还原原图）">${isEnhancing ? '✨ 增强处理中…' : '✨ 增强全部'}</button>
+                    ${items.some((x) => x.useEnhanced) ? '<button id="btn-restore-all" class="btn btn-sm btn-ghost" type="button" title="还原全部照片为原始拍摄图">↩ 还原原图</button>' : ''}
                     <button id="btn-sort-natural" class="btn btn-sm" type="button" title="按文件名中的数字自然顺序排列（如 2 在 10 前面）">🔤 按文件名排序</button>
                     <button id="btn-sort-reverse" class="btn btn-sm" type="button" title="一键首尾倒置全部照片顺序">⇅ 反转顺序</button>
                     <div class="mode-pills" role="group" aria-label="预览尺寸">
@@ -423,14 +491,20 @@ export async function renderCustomPhotoDocModal(
           </div>
 
           <div class="photo-modal-bottom">
-            <label class="checkbox-label">
-              <input id="custom-doc-ocr" type="checkbox" ${runOcr ? 'checked' : ''} ${ocrAvail.available ? '' : 'disabled'} />
-              <span>${
-                ocrAvail.available
-                  ? '保存后自动执行本地离线中英文 OCR 识别（立即可进行精确语句与语义检索）'
-                  : '未检测到本地 OCR 模型（仍可手动填写每页关键词/备注进行检索）'
-              }</span>
-            </label>
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <label class="checkbox-label">
+                <input id="custom-doc-enhance" type="checkbox" ${autoEnhance ? 'checked' : ''} />
+                <span>导入时自动画质增强（畸变纠正 + 去模糊，可在设置中调整风格）</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="custom-doc-ocr" type="checkbox" ${runOcr ? 'checked' : ''} ${ocrAvail.available ? '' : 'disabled'} />
+                <span>${
+                  ocrAvail.available
+                    ? '保存后自动执行本地离线中英文 OCR 识别（立即可进行精确语句与语义检索）'
+                    : '未检测到本地 OCR 模型（仍可手动填写每页关键词/备注进行检索）'
+                }</span>
+              </label>
+            </div>
             <div class="modal-footer" style="margin-top: 0;">
               <button id="modal-cancel" class="btn" type="button" ${isSaving ? 'disabled' : ''}>取消</button>
               <button id="modal-create-custom-doc" class="btn btn-primary" type="button" ${items.length === 0 || isSaving ? 'disabled' : ''}>
@@ -471,6 +545,70 @@ export async function renderCustomPhotoDocModal(
     const ocrCb = modalRoot.querySelector<HTMLInputElement>('#custom-doc-ocr');
     ocrCb?.addEventListener('change', () => {
       runOcr = ocrCb.checked;
+    });
+
+    const enhCb = modalRoot.querySelector<HTMLInputElement>('#custom-doc-enhance');
+    enhCb?.addEventListener('change', () => {
+      autoEnhance = enhCb.checked;
+    });
+
+    modalRoot.querySelector('#btn-enhance-all')?.addEventListener('click', () => {
+      if (isEnhancing || items.length === 0) {
+        return;
+      }
+      isEnhancing = true;
+      render();
+      void (async () => {
+        for (const it of items) {
+          if (!it.enhancedDataUrl) {
+            try {
+              await enhanceSingleItem(it);
+            } catch {
+              // 忽略单张失败
+            }
+          } else {
+            it.useEnhanced = true;
+          }
+        }
+      })().finally(() => {
+        isEnhancing = false;
+        render();
+      });
+    });
+
+    modalRoot.querySelector('#btn-restore-all')?.addEventListener('click', () => {
+      for (const it of items) {
+        it.useEnhanced = false;
+      }
+      render();
+    });
+
+    modalRoot.querySelectorAll<HTMLButtonElement>('[data-toggle-enh-idx]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (isEnhancing) {
+          return;
+        }
+        const idx = Number(btn.dataset.toggleEnhIdx);
+        const target = items[idx];
+        if (!target) {
+          return;
+        }
+        if (target.useEnhanced) {
+          target.useEnhanced = false;
+          render();
+        } else if (target.enhancedDataUrl) {
+          target.useEnhanced = true;
+          render();
+        } else {
+          isEnhancing = true;
+          render();
+          void enhanceSingleItem(target).finally(() => {
+            isEnhancing = false;
+            render();
+          });
+        }
+      });
     });
 
     const fileInput = modalRoot.querySelector<HTMLInputElement>('#custom-photo-input');
@@ -687,8 +825,8 @@ export async function renderCustomPhotoDocModal(
 
       const payload = items.map((it) => ({
         name: it.name,
-        dataUrl: it.dataUrl,
-        aspectRatio: it.aspectRatio,
+        dataUrl: getItemActiveDataUrl(it),
+        aspectRatio: getItemActiveAspectRatio(it),
         manualNote: it.manualNote,
       }));
 
