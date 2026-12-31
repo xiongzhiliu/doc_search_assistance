@@ -145,7 +145,7 @@ function extractParagraphText(pEl: Element): string {
     }
     const el = node as Element;
     if (el.localName === 't') {
-      parts.push(el.textContent ?? '');
+      parts.push(el.textContent);
       return;
     }
     if (el.localName === 'br') {
@@ -399,7 +399,7 @@ function splitRichHtmlIntoLogicalPages(
 
   const children = Array.from(root.children);
   if (children.length === 0) {
-    const txt = (root.textContent ?? '').trim();
+    const txt = root.textContent.trim();
     return [
       {
         html: txt
@@ -435,7 +435,7 @@ function splitRichHtmlIntoLogicalPages(
   for (const el of children) {
     const tag = el.tagName.toUpperCase();
     const isMajorHeading = tag === 'H1' || tag === 'H2';
-    const text = (el.textContent ?? '').trim();
+    const text = el.textContent.trim();
 
     if (isMajorHeading && curChars >= 280) {
       flush();
@@ -772,7 +772,7 @@ export function highlightTermsInRichContainer(
   const markEls: HTMLElement[] = [];
 
   for (const textNode of textNodes) {
-    const raw = textNode.textContent ?? '';
+    const raw = textNode.data;
     matcher.lastIndex = 0;
     if (!matcher.test(raw)) {
       continue;

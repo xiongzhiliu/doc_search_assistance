@@ -241,6 +241,41 @@ export async function recognizeCanvasOffline(canvas: HTMLCanvasElement): Promise
   };
 }
 
+/**
+ * 将图片 DataURL 加载到离屏 Canvas，供自定义照片文档执行离线 OCR 识别。
+ */
+export async function renderImageDataUrlToCanvas(
+  dataUrl: string,
+  maxDimension = 1800,
+): Promise<HTMLCanvasElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (w <= 0 || h <= 0) {
+        resolve(null);
+        return;
+      }
+      const scale = Math.min(1, maxDimension / Math.max(w, h));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(null);
+        return;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas);
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
 export async function terminateOfflineOcrWorker(): Promise<void> {
   if (!ocrWorkerPromise) {
     return;

@@ -5,8 +5,9 @@ import {
   streamAiChat,
   type AiContextPage,
 } from '../ai/aiService';
-import type { AiChatMessage, AiCitation, AiImageAttachment } from '../core/types';
+import type { AiChatMessage, AiCitation, AiImageAttachment, AiPageAttachment } from '../core/types';
 import type { LibraryManager } from './libraryManager';
+import { renderAgentPagePickerModal } from './pagePickerModal';
 
 function escapeHtml(text: string): string {
   return text
@@ -45,6 +46,7 @@ export class AiCornerWidget {
   private streamingMsgId: string | null = null;
   private outsideClickBound = false;
   private pendingImages: AiImageAttachment[] = [];
+  private pendingPages: AiPageAttachment[] = [];
   private draftText = '';
 
   constructor(
@@ -88,8 +90,12 @@ export class AiCornerWidget {
       if (modalRoot && modalRoot.contains(target)) {
         return;
       }
-      // 点击“解析此页”触发按钮时交给按钮自身打开逻辑，不提前收起
-      if (target.closest('[data-act="ask-ai-page"], .hit-ai-btn')) {
+      // 点击“解析此页”或“附加课件页”触发按钮时交给按钮自身打开逻辑，不提前收起
+      if (
+        target.closest(
+          '[data-act="ask-ai-page"], [data-act="attach-page-ai"], .hit-ai-btn, .hit-attach-btn',
+        )
+      ) {
         return;
       }
       this.toggleOpen(false);
@@ -118,6 +124,39 @@ export class AiCornerWidget {
     }
     if (autoSend) {
       void this.handleSend(prompt);
+    }
+  }
+
+  attachPageAndOpen(att: AiPageAttachment): void {
+    this.isOpen = true;
+    void this.library.updateSessionState({ aiPanelOpen: true });
+    this.addPendingPages([att]);
+    this.render();
+    const input = this.container?.querySelector<HTMLTextAreaElement>('#ai-chat-input');
+    input?.focus();
+  }
+
+  private addPendingPages(attachments: readonly AiPageAttachment[]): void {
+    const maxPages = 6;
+    let added = 0;
+    for (const att of attachments) {
+      const existingIdx = this.pendingPages.findIndex(
+        (p) => p.docId === att.docId && p.pageNumber === att.pageNumber,
+      );
+      if (existingIdx >= 0) {
+        this.pendingPages[existingIdx] = att;
+        added += 1;
+        continue;
+      }
+      if (this.pendingPages.length >= maxPages) {
+        this.host.onToast(`单条消息最多附加 ${maxPages} 个课件页面。`);
+        break;
+      }
+      this.pendingPages.push(att);
+      added += 1;
+    }
+    if (added > 0) {
+      this.renderPendingPages();
     }
   }
 
@@ -245,15 +284,17 @@ export class AiCornerWidget {
             accept="image/*"
             multiple
           />
+          <div id="ai-pending-pages" class="ai-pending-pages ${this.pendingPages.length > 0 ? '' : 'hidden'}"></div>
           <div id="ai-pending-images" class="ai-pending-images ${this.pendingImages.length > 0 ? '' : 'hidden'}"></div>
           <textarea
             id="ai-chat-input"
             class="ai-chat-input"
             rows="2"
-            placeholder="${isConfigured ? '粘贴文字、Ctrl+V 粘贴题目截图，或拖入图片…（Enter 发送，Shift+Enter 换行）' : '请先点击右上角 ⚙️ 配置模型路由并拉取模型…'}"
+            placeholder="${isConfigured ? '输入问题、Ctrl+V 粘贴截图，或点下方 📎 附加某页 PPT/PDF/文档直接提问…' : '请先点击右上角 ⚙️ 配置模型路由并拉取模型…'}"
           >${escapeHtml(this.draftText)}</textarea>
           <div class="ai-input-footer">
             <div class="ai-input-tools">
+              <button id="ai-btn-pick-page" class="btn btn-sm btn-ghost" type="button" title="直接把资料库中的某页 PPT/PDF/DOCX/照片或本地文件作为输入发给模型">📎 课件页/文件</button>
               <button id="ai-btn-pick-img" class="btn btn-sm btn-ghost" type="button" title="上传图片（支持多模态视觉模型，最多 4 张）">🖼️ 图片</button>
               <button id="ai-btn-capture-pdf" class="btn btn-sm btn-ghost" type="button" title="截取当前阅读器 PDF 页面作为图片发给模型">📸 截当前页</button>
             </div>
@@ -267,9 +308,56 @@ export class AiCornerWidget {
       </aside>
     `;
 
+    this.renderPendingPages();
     this.renderPendingImages();
     this.renderMessages();
     this.bindDrawerEvents();
+  }
+
+  private renderPendingPages(): void {
+    const strip = this.container?.querySelector<HTMLElement>('#ai-pending-pages');
+    if (!strip) {
+      return;
+    }
+    if (this.pendingPages.length === 0) {
+      strip.classList.add('hidden');
+      strip.innerHTML = '';
+      return;
+    }
+    strip.classList.remove('hidden');
+    strip.innerHTML = this.pendingPages
+      .map((att) => {
+        const modeBtn = att.imageDataUrl
+          ? `<button type="button" class="ai-page-chip-mode ${att.includeImage ? 'img-on' : ''}" data-toggle-page-img="${escapeHtml(att.id)}" title="${att.includeImage ? '当前同时发送文字+页面截图（点击切换为纯文字）' : '当前仅发送提取文字（点击切换为图文模式）'}">${att.includeImage ? '🖼️ 图文' : '📝 纯文'}</button>`
+          : '<span class="ai-page-chip-mode">📝 文字</span>';
+        return `
+          <div class="ai-page-chip" title="${escapeHtml(`${att.docName} 第${att.pageNumber}页${att.pageTitle ? ` · ${att.pageTitle}` : ''}`)}">
+            <span class="ai-page-chip-label">📎 ${escapeHtml(att.docName)} · P${att.pageNumber}</span>
+            ${modeBtn}
+            <button type="button" class="ai-page-chip-rm" data-rm-page="${escapeHtml(att.id)}" aria-label="移除课件页">×</button>
+          </div>
+        `;
+      })
+      .join('');
+
+    strip.querySelectorAll<HTMLButtonElement>('[data-toggle-page-img]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.togglePageImg;
+        const target = this.pendingPages.find((p) => p.id === id);
+        if (target && target.imageDataUrl) {
+          target.includeImage = !target.includeImage;
+          this.renderPendingPages();
+        }
+      });
+    });
+
+    strip.querySelectorAll<HTMLButtonElement>('[data-rm-page]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.rmPage;
+        this.pendingPages = this.pendingPages.filter((p) => p.id !== id);
+        this.renderPendingPages();
+      });
+    });
   }
 
   private renderPendingImages(): void {
@@ -348,7 +436,7 @@ export class AiCornerWidget {
       box.innerHTML = `
         <div class="ai-empty">
           <p><strong>多模态检索辅助面板已就绪</strong></p>
-          <p>支持粘贴<strong>简答题/计算题文字</strong>，也支持 <strong>Ctrl+V 粘贴题目截图</strong>、上传图片或点击「📸 截当前页」发送给支持视觉的模型，点击回复中的 <code>[文档 第X页]</code> 可一键跳转原页。</p>
+          <p>支持粘贴<strong>简答题/计算题文字</strong>，点击 <strong>📎 课件页/文件</strong> 直接将某页 PPT/PDF/文档/照片作为文件输入给模型，也支持 <strong>Ctrl+V 粘贴截图</strong>，点击回复中的 <code>[文档 第X页]</code> 可一键跳转原页。</p>
           ${!configured ? '<button id="ai-empty-config-btn" class="btn btn-primary btn-sm" type="button">⚙️ 配置 API 路由并拉取模型</button>' : ''}
         </div>
       `;
@@ -373,6 +461,19 @@ export class AiCornerWidget {
     el.dataset.msgId = msg.id;
 
     if (msg.role === 'user') {
+      const pagesHtml =
+        msg.attachedPages && msg.attachedPages.length > 0
+          ? `<div class="ai-msg-attached-pages">${msg.attachedPages
+              .map((p) => {
+                const isTemp = p.docId.startsWith('temp-attach::');
+                const label = `📎 ${escapeHtml(p.docName)} · P${p.pageNumber}${p.hasImage ? ' · 图文' : ''}`;
+                if (isTemp) {
+                  return `<span class="ai-msg-page-pill">${label}</span>`;
+                }
+                return `<button type="button" class="ai-msg-page-pill clickable" data-ai-doc="${escapeHtml(p.docId)}" data-ai-page="${p.pageNumber}" title="点击跳转至资料库原页">${label}</button>`;
+              })
+              .join('')}</div>`
+          : '';
       const imgsHtml =
         msg.images && msg.images.length > 0
           ? `<div class="ai-msg-images">${msg.images
@@ -385,10 +486,19 @@ export class AiCornerWidget {
       const textHtml = msg.content.trim()
         ? `<div class="ai-msg-text">${escapeHtml(msg.content).replace(/\n/g, '<br />')}</div>`
         : '';
-      el.innerHTML = `<div class="ai-msg-bubble">${imgsHtml}${textHtml}</div>`;
+      el.innerHTML = `<div class="ai-msg-bubble">${pagesHtml}${imgsHtml}${textHtml}</div>`;
       el.querySelectorAll<HTMLImageElement>('.ai-msg-img').forEach((imgEl) => {
         imgEl.addEventListener('click', () => {
           this.openImagePreview(imgEl.src, imgEl.alt);
+        });
+      });
+      el.querySelectorAll<HTMLButtonElement>('[data-ai-doc]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const docId = btn.dataset.aiDoc;
+          const page = Number(btn.dataset.aiPage);
+          if (docId && Number.isFinite(page)) {
+            this.host.onJumpToCitation(docId, page);
+          }
         });
       });
       return el;
@@ -587,6 +697,35 @@ export class AiCornerWidget {
       }
     });
 
+    container.querySelector('#ai-btn-pick-page')?.addEventListener('click', () => {
+      const modalRoot = document.getElementById('modal-root');
+      if (!modalRoot) {
+        return;
+      }
+      const openPage = this.host.getCurrentOpenPageInfo();
+      renderAgentPagePickerModal(
+        modalRoot,
+        this.library,
+        openPage?.docId ?? null,
+        openPage?.pageNumber ?? 1,
+        {
+          onClose: () => {
+            modalRoot.innerHTML = '';
+          },
+          onAttachPages: (atts) => {
+            modalRoot.innerHTML = '';
+            this.addPendingPages(atts);
+            this.host.onToast(
+              atts.length === 1
+                ? `已附加「${atts[0]?.docName ?? ''} 第${atts[0]?.pageNumber ?? 1}页」作为模型输入。`
+                : `已附加 ${atts.length} 个课件页面作为模型输入。`,
+            );
+            input?.focus();
+          },
+        },
+      );
+    });
+
     container.querySelector('#ai-btn-pick-img')?.addEventListener('click', () => {
       if (imgFileInput) {
         imgFileInput.value = '';
@@ -608,7 +747,9 @@ export class AiCornerWidget {
       }
       const cap = this.host.getCurrentPdfCanvas();
       if (!cap) {
-        this.host.onToast('请先在右侧阅读器中打开并渲染一个 PDF 页面。');
+        this.host.onToast(
+          '当前非 PDF 画布，可点击「📎 课件页/文件」直接附加当前 PPT/照片/文档页。',
+        );
         return;
       }
       const att = captureCanvasToAttachment(cap.canvas, cap.label);
@@ -624,7 +765,10 @@ export class AiCornerWidget {
     form?.addEventListener('submit', (e) => {
       e.preventDefault();
       const text = input?.value.trim() ?? '';
-      if ((text || this.pendingImages.length > 0) && !this.isStreaming) {
+      if (
+        (text || this.pendingImages.length > 0 || this.pendingPages.length > 0) &&
+        !this.isStreaming
+      ) {
         this.draftText = '';
         if (input) {
           input.value = '';
@@ -637,7 +781,10 @@ export class AiCornerWidget {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         const text = input.value.trim();
-        if ((text || this.pendingImages.length > 0) && !this.isStreaming) {
+        if (
+          (text || this.pendingImages.length > 0 || this.pendingPages.length > 0) &&
+          !this.isStreaming
+        ) {
           this.draftText = '';
           input.value = '';
           void this.handleSend(text);
@@ -770,12 +917,19 @@ export class AiCornerWidget {
     }
 
     const attachedImages = [...this.pendingImages];
+    const attachedPages = [...this.pendingPages];
     this.pendingImages = [];
+    this.pendingPages = [];
     this.draftText = '';
 
     const displayPrompt =
-      userText.trim() || (attachedImages.length > 0 ? '请结合图片中的题目/公式进行解析。' : '');
-    if (!displayPrompt && attachedImages.length === 0) {
+      userText.trim() ||
+      (attachedPages.length > 0
+        ? '请结合附加的课件页面内容进行详细解析与答题要点总结。'
+        : attachedImages.length > 0
+          ? '请结合图片中的题目/公式进行解析。'
+          : '');
+    if (!displayPrompt && attachedImages.length === 0 && attachedPages.length === 0) {
       return;
     }
 
@@ -786,17 +940,42 @@ export class AiCornerWidget {
       content: displayPrompt,
       createdAt: now,
       images: attachedImages.length > 0 ? attachedImages : undefined,
+      attachedPages:
+        attachedPages.length > 0
+          ? attachedPages.map((p) => ({
+              docId: p.docId,
+              docName: p.docName,
+              pageNumber: p.pageNumber,
+              hasImage: Boolean(p.includeImage && p.imageDataUrl),
+            }))
+          : undefined,
     };
 
     const historySnapshot = [...this.library.aiMessages];
     await this.library.appendAiMessage(userMsg);
 
     const contextPages = this.host.getContextPagesForPrompt(displayPrompt);
-    const citations: AiCitation[] = contextPages.map((p) => ({
-      docId: p.docId,
-      docName: p.docName,
-      pageNumber: p.pageNumber,
-    }));
+    const citationMap = new Map<string, AiCitation>();
+    for (const p of attachedPages) {
+      if (!p.docId.startsWith('temp-attach::')) {
+        citationMap.set(`${p.docId}#${p.pageNumber}`, {
+          docId: p.docId,
+          docName: p.docName,
+          pageNumber: p.pageNumber,
+        });
+      }
+    }
+    for (const p of contextPages) {
+      const k = `${p.docId}#${p.pageNumber}`;
+      if (!citationMap.has(k)) {
+        citationMap.set(k, {
+          docId: p.docId,
+          docName: p.docName,
+          pageNumber: p.pageNumber,
+        });
+      }
+    }
+    const citations = Array.from(citationMap.values());
 
     const assistantId = `a-${now + 1}`;
     const assistantMsg: AiChatMessage = {
@@ -819,6 +998,7 @@ export class AiCornerWidget {
         config: ai,
         userPrompt: displayPrompt,
         images: attachedImages,
+        attachedPages,
         history: historySnapshot,
         contextPages,
         signal: this.abortController.signal,

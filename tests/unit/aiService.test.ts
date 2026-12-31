@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildChatPayloadMessages,
+  extractFirstImageDataUrlFromHtml,
   normalizeApiBaseUrl,
   renderAiMarkdownToSafeHtml,
 } from '../../src/ai/aiService';
@@ -43,6 +44,73 @@ describe('AI 服务路由规范化、多模态图片载荷与安全 Markdown 引
         image_url: { url: 'data:image/jpeg;base64,AAAA' },
       });
     }
+  });
+
+  it('支持直接附加 PPT/PDF/照片页面作为文件输入（图文与纯文字模式均正确构建）', () => {
+    const withImg = buildChatPayloadMessages({
+      config: { ...DEFAULT_AI_CONFIG, selectedModel: 'gpt-4o' },
+      userPrompt: '请推导这一页的公式',
+      attachedPages: [
+        {
+          id: 'att-1',
+          docId: 'doc-ppt',
+          docName: '第3章_OFDM.pptx',
+          pageNumber: 12,
+          pageTitle: '循环前缀 CP 作用',
+          format: 'pptx',
+          text: '循环前缀 CP 用于消除符号间干扰 ISI 与载波间干扰 ICI。',
+          imageDataUrl: 'data:image/png;base64,BBBB',
+          includeImage: true,
+        },
+      ],
+      history: [],
+      contextPages: [],
+    });
+    const lastWithImg = withImg[withImg.length - 1];
+    expect(Array.isArray(lastWithImg?.content)).toBe(true);
+    if (Array.isArray(lastWithImg?.content)) {
+      const textPart = lastWithImg.content[0];
+      expect(textPart?.type).toBe('text');
+      if (textPart?.type === 'text') {
+        expect(textPart.text).toContain('第3章_OFDM.pptx 第12页');
+        expect(textPart.text).toContain('循环前缀 CP');
+      }
+      expect(lastWithImg.content[1]).toEqual({
+        type: 'image_url',
+        image_url: { url: 'data:image/png;base64,BBBB' },
+      });
+    }
+
+    const textOnlyAttached = buildChatPayloadMessages({
+      config: { ...DEFAULT_AI_CONFIG, selectedModel: 'deepseek-r1:8b' },
+      userPrompt: '总结本页',
+      attachedPages: [
+        {
+          id: 'att-2',
+          docId: 'doc-ppt',
+          docName: '第3章_OFDM.pptx',
+          pageNumber: 12,
+          format: 'pptx',
+          text: '循环前缀 CP 长度应大于最大多径时延扩展。',
+          imageDataUrl: 'data:image/png;base64,BBBB',
+          includeImage: false,
+        },
+      ],
+      history: [],
+      contextPages: [],
+    });
+    const lastTextOnly = textOnlyAttached[textOnlyAttached.length - 1];
+    expect(typeof lastTextOnly?.content).toBe('string');
+    if (typeof lastTextOnly?.content === 'string') {
+      expect(lastTextOnly.content).toContain('最大多径时延扩展');
+    }
+
+    expect(
+      extractFirstImageDataUrlFromHtml(
+        '<div><img src="data:image/jpeg;base64,XYZ123" alt="图1" /></div>',
+      ),
+    ).toBe('data:image/jpeg;base64,XYZ123');
+    expect(extractFirstImageDataUrlFromHtml('<p>无图片</p>')).toBeUndefined();
   });
 
   it('安全转义 HTML 并将已知页码引用转换为可点击按钮', () => {

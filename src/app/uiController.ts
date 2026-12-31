@@ -21,9 +21,11 @@ import {
 } from '../docs/officeParser';
 import { checkOfflineOcrPack } from '../ocr/ocrService';
 import { AiCornerWidget } from './aiWidget';
+import { renderCustomPhotoDocModal } from './customDocModal';
 import type { FilePickerWindow, IncomingPdfFile } from './fsTypes';
 import type { LibraryManager, SelfCheckItem } from './libraryManager';
 import { renderLibraryFormModal, renderMoveDocsModal } from './libraryModal';
+import { buildLibraryPageAttachment } from './pagePickerModal';
 import { renderSettingsModal } from './settingsModal';
 
 interface ReaderState {
@@ -46,6 +48,9 @@ function escapeHtml(text: string): string {
 
 function renderFormatBadge(format: DocumentFormat | undefined): string {
   const fmt = format ?? 'pdf';
+  if (fmt === 'images') {
+    return '<span class="badge badge-fmt-img">照片集</span>';
+  }
   if (fmt === 'pptx' || fmt === 'ppt') {
     return `<span class="badge badge-fmt-ppt">${fmt.toUpperCase()}</span>`;
   }
@@ -277,6 +282,7 @@ export class UiController {
         <div class="topbar-actions">
           <button id="btn-import-files" class="btn btn-primary" type="button" title="支持 PDF / PPTX / DOCX / PPT / DOC / MD / TXT">导入文档</button>
           <button id="btn-import-folder" class="btn" type="button">导入文件夹</button>
+          <button id="btn-new-photo-doc" class="btn" type="button" title="在当前资料库中导入多张照片新建文档，自动离线 OCR 并支持语句与语义搜索">📷 照片建文档</button>
           <button id="btn-dual-pane" class="btn" type="button" title="开启或关闭双栏对照阅读">双栏对照</button>
           <button id="btn-self-check" class="btn" type="button">考前自检</button>
           <button id="btn-settings" class="btn" type="button" title="配置 AI 路由/模型与本地存储">⚙️ 设置</button>
@@ -515,6 +521,20 @@ export class UiController {
   ): Promise<void> {
     const doc = this.library.getDocById(docId);
     const fmt = doc?.format ?? 'pdf';
+    if (fmt === 'images') {
+      const pageRec = this.library.getPageRecord(docId, pageNum);
+      if (pageRec?.imageDataUrl) {
+        box.innerHTML = '';
+        const img = document.createElement('img');
+        img.src = pageRec.imageDataUrl;
+        img.alt = `第 ${pageNum} 页照片缩略图`;
+        box.appendChild(img);
+      } else {
+        box.textContent = '无图片';
+      }
+      return;
+    }
+
     if (fmt !== 'pdf') {
       const pageRec = this.library.getPageRecord(docId, pageNum);
       const titleText = pageRec?.pageTitle ?? `第 ${pageNum} 页`;
@@ -569,6 +589,29 @@ export class UiController {
     const popup = this.qs<HTMLElement>('#thumb-hover-preview');
     const doc = this.library.getDocById(docId);
     const fmt = doc?.format ?? 'pdf';
+    if (fmt === 'images') {
+      const pageRec = this.library.getPageRecord(docId, pageNum);
+      if (!pageRec?.imageDataUrl) {
+        return;
+      }
+      const rect = anchorEl.getBoundingClientRect();
+      const popupW = Math.min(480, Math.max(320, window.innerWidth * 0.36));
+      let left = rect.right + 14;
+      if (left + popupW > window.innerWidth - 12) {
+        left = Math.max(12, rect.left - popupW - 14);
+      }
+      const top = Math.max(54, Math.min(window.innerHeight - 360, rect.top - 24));
+      popup.style.width = `${Math.round(popupW)}px`;
+      popup.style.left = `${Math.round(left)}px`;
+      popup.style.top = `${Math.round(top)}px`;
+      popup.innerHTML = `
+        <div class="thumb-hover-header">${escapeHtml(docName)} · 第 ${pageNum} 页（照片高清预览）</div>
+        <img class="thumb-hover-img" src="${pageRec.imageDataUrl}" alt="${escapeHtml(docName)} 第 ${pageNum} 页" />
+      `;
+      popup.classList.remove('hidden');
+      return;
+    }
+
     if (fmt !== 'pdf') {
       const pageRec = this.library.getPageRecord(docId, pageNum);
       if (!pageRec) {
@@ -652,6 +695,18 @@ export class UiController {
 
     this.qs('#btn-import-folder').addEventListener('click', () => {
       void this.handlePickFolder();
+    });
+
+    this.qs('#btn-new-photo-doc').addEventListener('click', () => {
+      void renderCustomPhotoDocModal(this.qs('#modal-root'), this.library, null, {
+        onClose: () => this.closeModal(),
+        onCreated: (doc, msg) => {
+          this.closeModal();
+          this.showToast(msg);
+          this.openPageInReader('primary', doc.docId, 1, []);
+          this.setMobilePane('reader');
+        },
+      });
     });
 
     this.qs('#btn-reverify-files').addEventListener('click', () => {
@@ -2326,6 +2381,26 @@ export class UiController {
 
     const cardFooter = document.createElement('div');
     cardFooter.className = 'hit-card-footer';
+
+    const attachBtn = document.createElement('button');
+    attachBtn.type = 'button';
+    attachBtn.className = 'btn btn-sm btn-ghost hit-attach-btn';
+    attachBtn.textContent = '📎 附加';
+    attachBtn.title = '把此页（文字+截图）直接作为模型输入附加到右下角面板';
+    attachBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void buildLibraryPageAttachment(this.library, hit.docId, hit.pageNumber, true).then((att) => {
+        if (!att) {
+          this.showToast('未能生成该页附件。');
+          return;
+        }
+        this.aiWidget.attachPageAndOpen(att);
+        this.showToast(
+          `已将「${hit.docName} 第${hit.pageNumber}页」附加给模型（${att.includeImage ? '图文模式' : '文字模式'}）。`,
+        );
+      });
+    });
+
     const askAiBtn = document.createElement('button');
     askAiBtn.type = 'button';
     askAiBtn.className = 'btn btn-sm btn-ghost hit-ai-btn';
@@ -2340,7 +2415,7 @@ export class UiController {
         : `请结合「${hit.docName} 第${hit.pageNumber}页」提炼核心概念、公式与例题解题要点。`;
       this.aiWidget.openAndAsk(prompt, true);
     });
-    cardFooter.appendChild(askAiBtn);
+    cardFooter.append(attachBtn, askAiBtn);
     body.appendChild(cardFooter);
 
     if (thumbBox) {
@@ -2676,8 +2751,14 @@ export class UiController {
         </button>
 
         ${
+          doc.format === 'images'
+            ? '<button class="btn btn-sm" data-act="append-photos" type="button" title="向当前照片文档继续追加照片并自动 OCR">+ 照片</button>'
+            : ''
+        }
+
+        ${
           slot === 'primary'
-            ? '<button class="btn btn-sm" data-act="send-secondary" type="button" title="发送到右侧对照栏">对照</button><button class="btn btn-sm" data-act="ask-ai-page" type="button" title="在辅助面板中讲解本页公式与考点">✦</button>'
+            ? '<button class="btn btn-sm" data-act="send-secondary" type="button" title="发送到右侧对照栏">对照</button><button class="btn btn-sm" data-act="attach-page-ai" type="button" title="把当前这一页（PPT/PDF/照片/文档）作为文件输入附加给右下角模型">📎 附加此页</button><button class="btn btn-sm" data-act="ask-ai-page" type="button" title="在辅助面板中讲解本页公式与考点">✦</button>'
             : ''
         }
       </div>
@@ -2730,11 +2811,36 @@ export class UiController {
     toolbar.querySelector('[data-act="bookmark"]')?.addEventListener('click', () => {
       this.openBookmarkModal(doc.docId, state.pageNumber);
     });
+    toolbar.querySelector('[data-act="append-photos"]')?.addEventListener('click', () => {
+      void renderCustomPhotoDocModal(this.qs('#modal-root'), this.library, doc, {
+        onClose: () => this.closeModal(),
+        onCreated: (updatedDoc, msg) => {
+          this.closeModal();
+          this.showToast(msg);
+          this.renderedStageMeta[slot] = { docId: null, mode: this.readerScrollMode, zoomKey: '' };
+          this.openPageInReader(slot, updatedDoc.docId, updatedDoc.pageCount, []);
+        },
+      });
+    });
     toolbar.querySelector('[data-act="send-secondary"]')?.addEventListener('click', () => {
       if (!this.dualPaneEnabled) {
         this.toggleDualPane();
       }
       this.openPageInReader('secondary', doc.docId, state.pageNumber, state.occurrences);
+    });
+    toolbar.querySelector('[data-act="attach-page-ai"]')?.addEventListener('click', () => {
+      void buildLibraryPageAttachment(this.library, doc.docId, state.pageNumber, true).then(
+        (att) => {
+          if (!att) {
+            this.showToast('未能生成当前页面附件。');
+            return;
+          }
+          this.aiWidget.attachPageAndOpen(att);
+          this.showToast(
+            `已附加「${doc.name} 第${state.pageNumber}页」给模型（${att.includeImage ? '文字+图片' : '纯文字'}），请输入你的问题。`,
+          );
+        },
+      );
     });
     toolbar.querySelector('[data-act="ask-ai-page"]')?.addEventListener('click', () => {
       this.aiWidget.openAndAsk(
@@ -2860,12 +2966,47 @@ export class UiController {
       return;
     }
     const fmt = doc.format ?? 'pdf';
+    const pageRec = this.library.getPageRecord(doc.docId, pageNumber);
+
+    if (fmt === 'images') {
+      noticeEl.classList.remove('hidden');
+      const statusText =
+        pageRec?.textSource === 'ocr'
+          ? `第 ${pageNumber} 页照片 · 已离线 OCR 识别（${pageRec.displayText.length} 字，支持精确与语义检索）`
+          : pageRec?.textSource === 'pdf-text'
+            ? `第 ${pageNumber} 页照片 · 已填写检索文字（${pageRec.displayText.length} 字）`
+            : `第 ${pageNumber} 页照片 · 尚未识别文字，可点右侧离线 OCR 或手动补充检索文字`;
+      noticeEl.innerHTML = `
+        <span>${escapeHtml(statusText)}</span>
+        <span style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+          <button class="btn btn-sm btn-primary" data-inline-ocr="1" type="button">🔍 离线 OCR 识别本页</button>
+          <button class="btn btn-sm" data-edit-page-text="1" type="button">✏️ 编辑检索文字</button>
+        </span>
+      `;
+      noticeEl.querySelector('[data-inline-ocr]')?.addEventListener('click', () => {
+        void this.library.runOcrOnPage(doc.docId, pageNumber).then((res) => {
+          this.showToast(res.message);
+          if (res.ok) {
+            this.renderedStageMeta[slot] = {
+              docId: null,
+              mode: this.readerScrollMode,
+              zoomKey: '',
+            };
+            this.openPageInReader(slot, doc.docId, pageNumber);
+          }
+        });
+      });
+      noticeEl.querySelector('[data-edit-page-text]')?.addEventListener('click', () => {
+        this.openEditPageTextModal(slot, doc.docId, pageNumber);
+      });
+      return;
+    }
+
     if (fmt !== 'pdf') {
       noticeEl.classList.add('hidden');
       return;
     }
 
-    const pageRec = this.library.getPageRecord(doc.docId, pageNumber);
     if (pageRec && pageRec.textSource === 'none') {
       noticeEl.classList.remove('hidden');
       noticeEl.innerHTML = `
@@ -2886,6 +3027,57 @@ export class UiController {
     } else {
       noticeEl.classList.add('hidden');
     }
+  }
+
+  private openEditPageTextModal(
+    slot: 'primary' | 'secondary',
+    docId: string,
+    pageNumber: number,
+  ): void {
+    const doc = this.library.getDocById(docId);
+    const pageRec = this.library.getPageRecord(docId, pageNumber);
+    if (!doc || !pageRec) {
+      return;
+    }
+    const modalRoot = this.qs<HTMLElement>('#modal-root');
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" id="edit-text-backdrop">
+        <div class="modal-card modal-card-wide">
+          <div class="modal-header">
+            <h2 class="modal-title">✏️ 编辑照片页检索文字（${escapeHtml(doc.name)} · 第 ${pageNumber} 页）</h2>
+            <button id="modal-close" class="btn btn-sm btn-ghost" type="button">关闭</button>
+          </div>
+          <p style="margin-top: 0; font-size: 12px; color: var(--text-secondary);">
+            可修正离线 OCR 识别的公式或手写字，或补充自定义关键词；保存后立即支持精确语句搜索与语义检索。
+          </p>
+          <textarea id="edit-page-textarea" class="note-textarea" style="min-height: 200px;">${escapeHtml(pageRec.displayText)}</textarea>
+          <div class="modal-footer">
+            <button id="modal-cancel" class="btn" type="button">取消</button>
+            <button id="modal-save-page-text" class="btn btn-primary" type="button">保存并更新索引</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const close = (): void => this.closeModal();
+    modalRoot.querySelector('#modal-close')?.addEventListener('click', close);
+    modalRoot.querySelector('#modal-cancel')?.addEventListener('click', close);
+    modalRoot.querySelector('#edit-text-backdrop')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        close();
+      }
+    });
+    modalRoot.querySelector('#modal-save-page-text')?.addEventListener('click', () => {
+      const nextText = (modalRoot.querySelector('#edit-page-textarea') as HTMLTextAreaElement)
+        .value;
+      void this.library.updatePageManualText(docId, pageNumber, nextText).then(() => {
+        close();
+        this.showToast(`已更新「${doc.name} 第 ${pageNumber} 页」检索文字。`);
+        this.updateReaderPageNotice(slot, doc, pageNumber);
+        if (this.currentQuery.trim() || this.examFilter !== 'all') {
+          this.runSearch(this.currentQuery, false);
+        }
+      });
+    });
   }
 
   private scrollContinuousReaderToPage(
@@ -3021,6 +3213,88 @@ export class UiController {
     }
   }
 
+  private renderPhotoAlbumStage(
+    slot: 'primary' | 'secondary',
+    stageEl: HTMLElement,
+    doc: DocumentRecord,
+  ): void {
+    const state = this.getReaderState(slot);
+    const isContinuous = this.readerScrollMode === 'continuous';
+    const availWidth = Math.max(280, stageEl.clientWidth - 44);
+    const targetWidthPx =
+      state.fitMode === 'fit-width'
+        ? availWidth
+        : Math.max(240, Math.round(availWidth * Math.max(0.5, Math.min(2.6, state.zoom)) * 0.85));
+
+    const targetPages: number[] = isContinuous
+      ? Array.from({ length: doc.pageCount }, (_, i) => i + 1)
+      : [state.pageNumber];
+
+    stageEl.innerHTML = '';
+    const stack = document.createElement('div');
+    stack.className = 'pdf-continuous-stack';
+
+    for (const p of targetPages) {
+      const rec = this.library.getPageRecord(doc.docId, p);
+      const ratio = rec?.aspectRatio && rec.aspectRatio > 0.2 ? rec.aspectRatio : 0.75;
+      const estH = Math.max(120, Math.round(targetWidthPx / ratio));
+
+      const pageShell = document.createElement('div');
+      pageShell.className = 'pdf-continuous-item';
+      pageShell.dataset.pageSlot = String(p);
+
+      const pageBadge = document.createElement('div');
+      pageBadge.className = 'pdf-page-divider-label';
+      pageBadge.textContent = `第 ${p} / ${doc.pageCount} 页${rec?.pageTitle ? ` · ${rec.pageTitle}` : ''}`;
+
+      const wrapper = document.createElement('div');
+      wrapper.className = 'pdf-page-wrapper';
+      wrapper.dataset.wrapper = slot;
+      wrapper.dataset.wrapperPage = String(p);
+      wrapper.style.width = `${targetWidthPx}px`;
+      wrapper.style.height = `${estH}px`;
+
+      if (rec?.imageDataUrl) {
+        const img = document.createElement('img');
+        img.className = 'photo-page-img';
+        img.src = rec.imageDataUrl;
+        img.alt = `${doc.name} 第 ${p} 页`;
+        img.onload = () => {
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            const realH = Math.round((targetWidthPx * img.naturalHeight) / img.naturalWidth);
+            wrapper.style.height = `${realH}px`;
+          }
+        };
+        wrapper.appendChild(img);
+      }
+
+      const hl = document.createElement('div');
+      hl.className = 'highlight-layer';
+      hl.dataset.hl = slot;
+      hl.dataset.hlPage = String(p);
+
+      wrapper.appendChild(hl);
+      pageShell.append(pageBadge, wrapper);
+      stack.appendChild(pageShell);
+    }
+
+    stageEl.appendChild(stack);
+    this.renderedStageMeta[slot] = {
+      docId: doc.docId,
+      mode: this.readerScrollMode,
+      zoomKey: `${state.fitMode}:${state.zoom}`,
+    };
+
+    if (isContinuous) {
+      this.attachContinuousScrollTracker(slot, stageEl, doc);
+      this.scrollContinuousReaderToPage(slot, state.pageNumber, false);
+    }
+
+    for (const p of targetPages) {
+      this.renderHighlightForPage(slot, doc.docId, p, p === state.pageNumber);
+    }
+  }
+
   private async renderPdfCanvas(slot: 'primary' | 'secondary'): Promise<void> {
     const state = this.getReaderState(slot);
     if (!state.docId) {
@@ -3038,8 +3312,15 @@ export class UiController {
       return;
     }
 
-    // 1. 非 PDF 文档（PPTX / DOCX / DOC / PPT / MD / TXT）：富文本连续/单页阅读器
+    // 1. 照片集文档（format === 'images'）：连续/单页照片堆栈 + OCR 高亮层
     const fmt = doc.format ?? 'pdf';
+    if (fmt === 'images') {
+      this.updateReaderPageNotice(slot, doc, state.pageNumber);
+      this.renderPhotoAlbumStage(slot, stageEl, doc);
+      return;
+    }
+
+    // 2. 非 PDF 文档（PPTX / DOCX / DOC / PPT / MD / TXT）：富文本连续/单页阅读器
     if (fmt !== 'pdf') {
       noticeEl.classList.add('hidden');
       this.renderRichDocumentStage(slot, stageEl, doc);
@@ -3301,7 +3582,8 @@ export class UiController {
       return;
     }
 
-    if ((doc.format ?? 'pdf') !== 'pdf') {
+    const fmt = doc.format ?? 'pdf';
+    if (fmt !== 'pdf' && fmt !== 'images') {
       const stageEl = this.root.querySelector<HTMLElement>(`[data-stage="${slot}"]`);
       if (stageEl) {
         this.renderRichDocumentStage(slot, stageEl, doc);

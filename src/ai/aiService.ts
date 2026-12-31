@@ -3,6 +3,7 @@ import type {
   AiCitation,
   AiConfig,
   AiImageAttachment,
+  AiPageAttachment,
   AiPresetMode,
 } from '../core/types';
 
@@ -195,27 +196,69 @@ export interface StreamChatParams {
   config: AiConfig;
   userPrompt: string;
   images?: readonly AiImageAttachment[];
+  attachedPages?: readonly AiPageAttachment[];
   history: readonly AiChatMessage[];
   contextPages: readonly AiContextPage[];
   signal?: AbortSignal;
   onToken: (partialText: string) => void;
 }
 
+/**
+ * 从 PPTX / DOCX 的富文本 HTML 中提取首张嵌入式图片 DataURL（便于多模态模型同时看图与文字）。
+ */
+export function extractFirstImageDataUrlFromHtml(richHtml?: string): string | undefined {
+  if (!richHtml) {
+    return undefined;
+  }
+  const m = /src=["'](data:image\/[^"']+)["']/i.exec(richHtml);
+  return m?.[1];
+}
+
+function buildAttachedPagesBlock(attachedPages?: readonly AiPageAttachment[]): string {
+  if (!attachedPages || attachedPages.length === 0) {
+    return '';
+  }
+  const sections = attachedPages.map((p, idx) => {
+    const titlePart = p.pageTitle ? ` · ${p.pageTitle}` : '';
+    const trimmedText = p.text.length > 3000 ? `${p.text.slice(0, 3000)}…` : p.text;
+    const body = trimmedText.trim()
+      ? trimmedText
+      : '（本页以图像/公式为主，请直接结合附带的页面截图识别作答）';
+    return `【用户指定参考文档页 ${idx + 1}】[${p.docName} 第${p.pageNumber}页]（${p.format.toUpperCase()}${titlePart}）\n${body}`;
+  });
+  return `用户主动附加了以下指定课件/文档页面作为核心参考文件，请重点依据这些页面内容解答：\n\n${sections.join('\n\n')}`;
+}
+
 function buildUserContent(
   text: string,
   images?: readonly AiImageAttachment[],
+  attachedPages?: readonly AiPageAttachment[],
 ): string | AiMessageContentPart[] {
-  if (!images || images.length === 0) {
+  const imageUrls: string[] = [];
+  if (attachedPages) {
+    for (const p of attachedPages) {
+      if (p.includeImage && p.imageDataUrl) {
+        imageUrls.push(p.imageDataUrl);
+      }
+    }
+  }
+  if (images) {
+    for (const img of images) {
+      if (img.dataUrl) {
+        imageUrls.push(img.dataUrl);
+      }
+    }
+  }
+
+  if (imageUrls.length === 0) {
     return text;
   }
   const parts: AiMessageContentPart[] = [{ type: 'text', text }];
-  for (const img of images) {
-    if (img.dataUrl) {
-      parts.push({
-        type: 'image_url',
-        image_url: { url: img.dataUrl },
-      });
-    }
+  for (const url of imageUrls) {
+    parts.push({
+      type: 'image_url',
+      image_url: { url },
+    });
   }
   return parts;
 }
@@ -223,17 +266,19 @@ function buildUserContent(
 /**
  * 构建兼容 OpenAI 多模态与纯文本模型的 messages 载荷：
  * - 无图片时保持纯字符串 content，兼容所有纯文本模型；
- * - 含图片时使用标准 content 数组（text + image_url），兼容视觉/多模态模型。
+ * - 含图片或带截图的课件页附件时使用标准 content 数组（text + image_url），兼容视觉/多模态模型。
  */
 export function buildChatPayloadMessages(params: {
   config: AiConfig;
   userPrompt: string;
   images?: readonly AiImageAttachment[];
+  attachedPages?: readonly AiPageAttachment[];
   history: readonly AiChatMessage[];
   contextPages: readonly AiContextPage[];
 }): AiOutboundMessage[] {
-  const { config, userPrompt, images, history, contextPages } = params;
+  const { config, userPrompt, images, attachedPages, history, contextPages } = params;
   const systemPrompt = getPresetSystemPrompt(config.presetMode, config.customSystemPrompt);
+  const attachedBlock = buildAttachedPagesBlock(attachedPages);
   const contextBlock = buildContextBlock(contextPages);
 
   const messages: AiOutboundMessage[] = [{ role: 'system', content: systemPrompt }];
@@ -253,14 +298,17 @@ export function buildChatPayloadMessages(params: {
   });
 
   const effectivePrompt =
-    userPrompt.trim() || '请仔细识别图片中的题目、图表或公式，并结合课件资料给出清晰解答。';
-  const finalUserText = contextBlock
-    ? `${contextBlock}\n\n---\n用户问题：${effectivePrompt}`
-    : effectivePrompt;
+    userPrompt.trim() || '请仔细阅读附带的课件页面/图片中的题目、图表或公式，给出清晰准确的解答。';
+
+  const prefixBlocks = [attachedBlock, contextBlock].filter(Boolean);
+  const finalUserText =
+    prefixBlocks.length > 0
+      ? `${prefixBlocks.join('\n\n')}\n\n---\n用户问题：${effectivePrompt}`
+      : effectivePrompt;
 
   messages.push({
     role: 'user',
-    content: buildUserContent(finalUserText, images),
+    content: buildUserContent(finalUserText, images, attachedPages),
   });
 
   return messages;
@@ -357,7 +405,8 @@ export function captureCanvasToAttachment(
  * 调用用户配置的 OpenAI 兼容 /chat/completions 接口，支持多模态图片输入、流式输出与非流式自动降级。
  */
 export async function streamAiChat(params: StreamChatParams): Promise<string> {
-  const { config, userPrompt, images, history, contextPages, signal, onToken } = params;
+  const { config, userPrompt, images, attachedPages, history, contextPages, signal, onToken } =
+    params;
   const base = normalizeApiBaseUrl(config.apiBaseUrl);
   if (!base) {
     throw new Error('尚未配置模型 API 路由，请点击右上角齿轮图标打开设置。');
@@ -371,6 +420,7 @@ export async function streamAiChat(params: StreamChatParams): Promise<string> {
     config,
     userPrompt,
     images,
+    attachedPages,
     history,
     contextPages,
   });
@@ -394,10 +444,12 @@ export async function streamAiChat(params: StreamChatParams): Promise<string> {
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => '');
-    const hasImages = Boolean(images && images.length > 0);
+    const hasImages =
+      Boolean(images && images.length > 0) ||
+      Boolean(attachedPages?.some((p) => p.includeImage && p.imageDataUrl));
     const visionHint =
       hasImages && /(?:image|vision|multimodal|content|array|unsupported)/i.test(errBody)
-        ? '\n提示：当前所选模型可能不支持图片输入，请在顶部下拉框切换支持视觉/多模态的模型，或移除图片后重试。'
+        ? '\n提示：当前所选模型可能不支持图片输入，请在顶部切换视觉/多模态模型，或取消勾选附件页的“附带截图”后重试。'
         : '';
     throw new Error(
       `模型接口返回 HTTP ${res.status}${errBody ? `：${errBody.slice(0, 240)}` : ''}${visionHint}`,

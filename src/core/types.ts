@@ -61,7 +61,7 @@ export interface PageExamFeatures {
   tags: PageExamTag[];
 }
 
-export type DocumentFormat = 'pdf' | 'pptx' | 'docx' | 'doc' | 'ppt' | 'text';
+export type DocumentFormat = 'pdf' | 'pptx' | 'docx' | 'doc' | 'ppt' | 'text' | 'images';
 
 export interface PageIndexRecord {
   /** 主键：`${docId}#${pageNumber}` */
@@ -84,6 +84,8 @@ export interface PageIndexRecord {
   examFeatures?: PageExamFeatures;
   /** 可选：非 PDF 文档（PPTX / DOCX / MD / TXT）的富文本 HTML 内容 */
   richHtml?: string;
+  /** 可选：自定义照片文档（format==='images'）的单页高清图片 DataURL */
+  imageDataUrl?: string;
   /** 可选：页面/幻灯片标题 */
   pageTitle?: string;
 }
@@ -281,6 +283,20 @@ export interface AiImageAttachment {
   dataUrl: string;
 }
 
+export interface AiPageAttachment {
+  id: string;
+  docId: string;
+  docName: string;
+  pageNumber: number;
+  pageTitle?: string;
+  format: DocumentFormat;
+  text: string;
+  /** 可选：该页渲染截图或内嵌图片（供支持视觉/多模态的模型直接看图） */
+  imageDataUrl?: string;
+  /** 是否在发送时一并附带该页图片（默认开启；纯文本模型可勾选关闭） */
+  includeImage: boolean;
+}
+
 export interface AiChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -289,6 +305,12 @@ export interface AiChatMessage {
   model?: string;
   citations?: AiCitation[];
   images?: AiImageAttachment[];
+  attachedPages?: Array<{
+    docId: string;
+    docName: string;
+    pageNumber: number;
+    hasImage?: boolean;
+  }>;
   error?: boolean;
 }
 

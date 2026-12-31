@@ -6,8 +6,13 @@ import {
   detectDocumentFormat,
   indexOfficeOrTextDocument,
   isSupportedDocumentFile,
+  normalizePlainTextForIndex,
 } from '../docs/officeParser';
-import { checkOfflineOcrPack, recognizeCanvasOffline } from '../ocr/ocrService';
+import {
+  checkOfflineOcrPack,
+  recognizeCanvasOffline,
+  renderImageDataUrlToCanvas,
+} from '../ocr/ocrService';
 import {
   DEFAULT_LIBRARY_ID,
   type AiChatMessage,
@@ -1059,7 +1064,327 @@ export class LibraryManager {
   }
 
   /**
-   * 对指定单页（通常为无文字扫描页）执行 100% 本地离线 OCR 识别并持久化结果。
+   * 在指定资料库中创建一个自定义多图文档（导入多张照片/截图作为一个独立可检索文件），
+   * 可选创建后自动执行本地离线 OCR 识别，支持精确语句检索与离线语义搜索。
+   */
+  async createCustomImageDocument(params: {
+    name: string;
+    items: ReadonlyArray<{
+      name: string;
+      dataUrl: string;
+      aspectRatio: number;
+      manualNote?: string;
+    }>;
+    runOcrImmediately: boolean;
+    libraryId?: string;
+  }): Promise<{ doc: DocumentRecord; ocrRecognized: number }> {
+    const trimmedName =
+      params.name.trim() || `自定义照片文档-${new Date().toLocaleDateString('zh-CN')}`;
+    if (params.items.length === 0) {
+      throw new Error('请至少添加 1 张照片。');
+    }
+
+    const effectiveLibId =
+      params.libraryId && this.libraries.some((l) => l.id === params.libraryId)
+        ? params.libraryId
+        : this.activeLibraryId;
+
+    const now = Date.now();
+    const docId = `custom-img::${effectiveLibId}::${now}-${Math.random().toString(36).slice(2, 7)}`;
+    const existingLibDocs = this.getDocsInLibrary(effectiveLibId);
+    const maxSort = existingLibDocs.reduce(
+      (mx, d) => (typeof d.sortOrder === 'number' ? Math.max(mx, d.sortOrder) : mx),
+      existingLibDocs.length - 1,
+    );
+
+    const totalSize = params.items.reduce(
+      (sum, it) => sum + Math.round(it.dataUrl.length * 0.75),
+      0,
+    );
+    const pages: PageIndexRecord[] = [];
+    let searchablePageCount = 0;
+    let noTextPageCount = 0;
+
+    for (let i = 0; i < params.items.length; i += 1) {
+      const item = params.items[i];
+      if (!item) {
+        continue;
+      }
+      const pageNum = i + 1;
+      const manual = (item.manualNote ?? '').trim();
+      const normalized = manual
+        ? normalizePlainTextForIndex(manual)
+        : { normText: '', displayText: '' };
+      const hasManualText = normalized.normText.trim().length > 0;
+      if (hasManualText) {
+        searchablePageCount += 1;
+      } else {
+        noTextPageCount += 1;
+      }
+
+      pages.push({
+        key: `${docId}#${pageNum}`,
+        docId,
+        pageNumber: pageNum,
+        normText: normalized.normText,
+        displayText: normalized.displayText,
+        segments: [],
+        aspectRatio: item.aspectRatio > 0.2 ? item.aspectRatio : 0.75,
+        textSource: hasManualText ? 'pdf-text' : 'none',
+        examFeatures: hasManualText
+          ? analyzePageExamFeatures(normalized.displayText, normalized.normText)
+          : undefined,
+        imageDataUrl: item.dataUrl,
+        pageTitle: item.name || `照片 ${pageNum}`,
+      });
+    }
+
+    const docRecord: DocumentRecord = {
+      docId,
+      libraryId: effectiveLibId,
+      format: 'images',
+      sortOrder: maxSort + 1,
+      name: trimmedName,
+      relativePath: trimmedName,
+      size: totalSize,
+      lastModified: now,
+      contentHash: `img-${now.toString(16)}`,
+      pageCount: pages.length,
+      searchablePageCount,
+      noTextPageCount,
+      errorPageNumbers: [],
+      status: 'ready',
+      hasFileHandle: false,
+      hasCachedBlob: true,
+      indexedAt: now,
+    };
+
+    this.docs.push(docRecord);
+    this.pages.push(...pages);
+    await saveDocument(docRecord);
+    await savePagesBatch(pages);
+    invalidateSemanticIndexCache();
+    this.notify();
+
+    let ocrRecognized = 0;
+    if (params.runOcrImmediately) {
+      const ocrAvail = await checkOfflineOcrPack();
+      if (ocrAvail.available) {
+        ocrRecognized = await this.runOcrOnDocPages(docRecord, pages);
+      }
+    }
+
+    return { doc: docRecord, ocrRecognized };
+  }
+
+  /**
+   * 向已有的自定义照片文档中追加更多照片，并可选立即执行离线 OCR。
+   */
+  async appendImagesToDocument(
+    docId: string,
+    items: ReadonlyArray<{
+      name: string;
+      dataUrl: string;
+      aspectRatio: number;
+      manualNote?: string;
+    }>,
+    runOcrImmediately: boolean,
+  ): Promise<{ addedPages: number; ocrRecognized: number }> {
+    const doc = this.getDocById(docId);
+    if (!doc || doc.format !== 'images' || items.length === 0) {
+      return { addedPages: 0, ocrRecognized: 0 };
+    }
+
+    const startPage = doc.pageCount + 1;
+    const newPages: PageIndexRecord[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item) {
+        continue;
+      }
+      const pageNum = startPage + i;
+      const manual = (item.manualNote ?? '').trim();
+      const normalized = manual
+        ? normalizePlainTextForIndex(manual)
+        : { normText: '', displayText: '' };
+      const hasManual = normalized.normText.trim().length > 0;
+
+      if (hasManual) {
+        doc.searchablePageCount += 1;
+      } else {
+        doc.noTextPageCount += 1;
+      }
+      doc.size += Math.round(item.dataUrl.length * 0.75);
+
+      newPages.push({
+        key: `${docId}#${pageNum}`,
+        docId,
+        pageNumber: pageNum,
+        normText: normalized.normText,
+        displayText: normalized.displayText,
+        segments: [],
+        aspectRatio: item.aspectRatio > 0.2 ? item.aspectRatio : 0.75,
+        textSource: hasManual ? 'pdf-text' : 'none',
+        examFeatures: hasManual
+          ? analyzePageExamFeatures(normalized.displayText, normalized.normText)
+          : undefined,
+        imageDataUrl: item.dataUrl,
+        pageTitle: item.name || `照片 ${pageNum}`,
+      });
+    }
+
+    doc.pageCount += newPages.length;
+    doc.lastModified = Date.now();
+    this.pages.push(...newPages);
+    await savePagesBatch(newPages);
+    await saveDocument(doc);
+    invalidateSemanticIndexCache();
+    this.notify();
+
+    let ocrRecognized = 0;
+    if (runOcrImmediately) {
+      const ocrAvail = await checkOfflineOcrPack();
+      if (ocrAvail.available) {
+        ocrRecognized = await this.runOcrOnDocPages(doc, newPages);
+      }
+    }
+
+    return { addedPages: newPages.length, ocrRecognized };
+  }
+
+  /**
+   * 手动编辑或补充某页（尤其是照片/OCR 页）的检索文字，立即生效于精确语句和语义搜索。
+   */
+  async updatePageManualText(docId: string, pageNumber: number, rawText: string): Promise<boolean> {
+    const doc = this.getDocById(docId);
+    const pageRec = this.getPageRecord(docId, pageNumber);
+    if (!doc || !pageRec) {
+      return false;
+    }
+
+    const wasNoText = pageRec.textSource === 'none';
+    const normalized = normalizePlainTextForIndex(rawText);
+    const hasText = normalized.normText.trim().length > 0;
+
+    pageRec.normText = normalized.normText;
+    pageRec.displayText = normalized.displayText;
+    // 若用户编辑了文字，清空旧行坐标避免高亮错位
+    pageRec.segments = [];
+    pageRec.textSource = hasText ? 'ocr' : 'none';
+    pageRec.examFeatures = hasText
+      ? analyzePageExamFeatures(normalized.displayText, normalized.normText)
+      : undefined;
+
+    if (wasNoText && hasText) {
+      doc.searchablePageCount += 1;
+      doc.noTextPageCount = Math.max(0, doc.noTextPageCount - 1);
+    } else if (!wasNoText && !hasText) {
+      doc.searchablePageCount = Math.max(0, doc.searchablePageCount - 1);
+      doc.noTextPageCount += 1;
+    }
+
+    await savePagesBatch([pageRec]);
+    await saveDocument(doc);
+    if (hasText && !this.settings.ocrEnabled) {
+      this.settings = { ...this.settings, ocrEnabled: true };
+      await saveSettings(this.settings);
+    }
+    invalidateSemanticIndexCache();
+    this.notify();
+    return true;
+  }
+
+  private async runOcrOnDocPages(
+    doc: DocumentRecord,
+    targetPages: readonly PageIndexRecord[],
+  ): Promise<number> {
+    let recognized = 0;
+    this.progress = {
+      active: true,
+      totalFiles: targetPages.length,
+      processedFiles: 0,
+      currentFileName: doc.name,
+      currentPage: 0,
+      currentFilePages: targetPages.length,
+      message: `正在对「${doc.name}」执行离线 OCR 识别…`,
+    };
+    this.notify();
+
+    try {
+      for (let i = 0; i < targetPages.length; i += 1) {
+        const pageRec = targetPages[i];
+        if (!pageRec) {
+          continue;
+        }
+        this.progress.processedFiles = i;
+        this.progress.currentPage = i + 1;
+        this.progress.message = `离线 OCR 识别 (${i + 1}/${targetPages.length})：${doc.name} 第 ${pageRec.pageNumber} 页`;
+        this.notify();
+
+        try {
+          const canvas = pageRec.imageDataUrl
+            ? await renderImageDataUrlToCanvas(pageRec.imageDataUrl, 1800)
+            : await this.pdfService.renderPageToOffscreenCanvas(
+                doc.docId,
+                pageRec.pageNumber,
+                1400,
+              );
+          if (!canvas) {
+            continue;
+          }
+          const out = await recognizeCanvasOffline(canvas);
+          if (out.normText.trim()) {
+            const wasNoText = pageRec.textSource === 'none';
+            const existingManual = pageRec.displayText.trim();
+            if (existingManual && pageRec.textSource === 'pdf-text') {
+              const merged = normalizePlainTextForIndex(`${existingManual}\n${out.displayText}`);
+              pageRec.normText = merged.normText;
+              pageRec.displayText = merged.displayText;
+              pageRec.segments = [];
+            } else {
+              pageRec.normText = out.normText;
+              pageRec.displayText = out.displayText;
+              pageRec.segments = out.segments;
+            }
+            pageRec.textSource = 'ocr';
+            pageRec.examFeatures = analyzePageExamFeatures(pageRec.displayText, pageRec.normText);
+            if (wasNoText) {
+              doc.searchablePageCount += 1;
+              doc.noTextPageCount = Math.max(0, doc.noTextPageCount - 1);
+            }
+            await savePagesBatch([pageRec]);
+            await saveDocument(doc);
+            recognized += 1;
+          }
+        } catch {
+          // 单页失败不中断其余照片识别
+        }
+      }
+
+      if (recognized > 0) {
+        invalidateSemanticIndexCache();
+        if (!this.settings.ocrEnabled) {
+          this.settings = { ...this.settings, ocrEnabled: true };
+          await saveSettings(this.settings);
+        }
+      }
+      return recognized;
+    } finally {
+      this.progress = {
+        active: false,
+        totalFiles: targetPages.length,
+        processedFiles: targetPages.length,
+        currentFileName: '',
+        currentPage: 0,
+        currentFilePages: 0,
+        message: '',
+      };
+      this.notify();
+    }
+  }
+
+  /**
+   * 对指定单页（无文字 PDF 扫描页或自定义照片文档页）执行 100% 本地离线 OCR 识别并持久化结果。
    */
   async runOcrOnPage(
     docId: string,
@@ -1088,13 +1413,19 @@ export class LibraryManager {
     this.notify();
 
     try {
-      const canvas = await this.pdfService.renderPageToOffscreenCanvas(docId, pageNumber, 1400);
+      const canvas = pageRec.imageDataUrl
+        ? await renderImageDataUrlToCanvas(pageRec.imageDataUrl, 1800)
+        : await this.pdfService.renderPageToOffscreenCanvas(docId, pageNumber, 1400);
       if (!canvas) {
-        return { ok: false, chars: 0, message: '无法渲染该页画布，请先确认 PDF 文件已就绪。' };
+        return { ok: false, chars: 0, message: '无法渲染该页画布，请先确认文件已就绪。' };
       }
       const out = await recognizeCanvasOffline(canvas);
       if (!out.normText.trim()) {
-        return { ok: false, chars: 0, message: '该页未识别出有效文字内容。' };
+        return {
+          ok: false,
+          chars: 0,
+          message: '该页未识别出有效文字内容，可手动点击“编辑文字”补充备注。',
+        };
       }
 
       const wasNoText = pageRec.textSource === 'none';
@@ -1195,11 +1526,13 @@ export class LibraryManager {
         this.notify();
 
         try {
-          const canvas = await this.pdfService.renderPageToOffscreenCanvas(
-            doc.docId,
-            pageRec.pageNumber,
-            1400,
-          );
+          const canvas = pageRec.imageDataUrl
+            ? await renderImageDataUrlToCanvas(pageRec.imageDataUrl, 1800)
+            : await this.pdfService.renderPageToOffscreenCanvas(
+                doc.docId,
+                pageRec.pageNumber,
+                1400,
+              );
           if (!canvas) {
             failedPages += 1;
             continue;
