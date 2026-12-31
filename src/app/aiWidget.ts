@@ -5,7 +5,14 @@ import {
   streamAiChat,
   type AiContextPage,
 } from '../ai/aiService';
-import type { AiChatMessage, AiCitation, AiImageAttachment, AiPageAttachment } from '../core/types';
+import { createRagToolkit, retrieveRagContext } from '../ai/ragEngine';
+import type {
+  AiChatMessage,
+  AiCitation,
+  AiImageAttachment,
+  AiPageAttachment,
+  RagScope,
+} from '../core/types';
 import type { LibraryManager } from './libraryManager';
 import { renderAgentPagePickerModal } from './pagePickerModal';
 
@@ -225,6 +232,12 @@ export class AiCornerWidget {
 
     const openPage = this.host.getCurrentOpenPageInfo();
     const activeLib = this.library.getActiveLibrary();
+    const activeLibDocCount = this.library
+      .getDocsInLibrary(activeLib.id)
+      .filter((d) => d.status !== 'error').length;
+    const totalDocCount = this.library.docs.filter((d) => d.status !== 'error').length;
+    const effectiveRagScope: RagScope = ai.ragScope ?? (ai.useLibraryContext ? 'active' : 'off');
+    const agenticOn = ai.ragAgenticMode !== false;
 
     const drawerStyleParts: string[] = [];
     if (this.customWidth) {
@@ -258,10 +271,21 @@ export class AiCornerWidget {
         </div>
 
         <div class="ai-context-bar">
-          <label class="checkbox-label">
-            <input id="ai-ctx-lib" type="checkbox" ${ai.useLibraryContext ? 'checked' : ''} />
-            <span>结合检索资料（${escapeHtml(activeLib.name)}）</span>
-          </label>
+          <div class="ai-rag-bar-group">
+            <select id="ai-rag-scope" class="ai-rag-select" title="将整个资料库作为 RAG 知识库供模型检索与作答">
+              <option value="active" ${effectiveRagScope === 'active' ? 'selected' : ''}>📚 RAG: ${escapeHtml(activeLib.name)} (${activeLibDocCount}份)</option>
+              <option value="all" ${effectiveRagScope === 'all' ? 'selected' : ''}>🌐 RAG: 全部资料库 (${totalDocCount}份)</option>
+              <option value="off" ${effectiveRagScope === 'off' ? 'selected' : ''}>🚫 关闭 RAG</option>
+            </select>
+            ${
+              effectiveRagScope !== 'off'
+                ? `<label class="checkbox-label" title="开启后模型可主动多轮搜索全库文档、精读连续页并精准定位出处（不支持工具调用的模型自动回退为快速 RAG）">
+                    <input id="ai-rag-agentic" type="checkbox" ${agenticOn ? 'checked' : ''} />
+                    <span>🧠 深度查库</span>
+                  </label>`
+                : ''
+            }
+          </div>
           <label class="checkbox-label">
             <input id="ai-ctx-page" type="checkbox" ${ai.includeCurrentPage ? 'checked' : ''} />
             <span>${openPage ? `当前页: P${openPage.pageNumber}` : '当前阅读页'}</span>
@@ -269,6 +293,7 @@ export class AiCornerWidget {
         </div>
 
         <div class="ai-quick-prompts">
+          <button type="button" class="ai-quick-chip" data-qprompt="locate" title="先在全库定位目标知识点在哪些文档第几页，再结合原文解答">📍 定位出处并解答</button>
           <button type="button" class="ai-quick-chip" data-qprompt="short">📝 简答题得分点</button>
           <button type="button" class="ai-quick-chip" data-qprompt="calc">🧮 计算题分步推导</button>
           <button type="button" class="ai-quick-chip" data-qprompt="page">📖 总结当前页</button>
@@ -435,8 +460,8 @@ export class AiCornerWidget {
       );
       box.innerHTML = `
         <div class="ai-empty">
-          <p><strong>多模态检索辅助面板已就绪</strong></p>
-          <p>支持粘贴<strong>简答题/计算题文字</strong>，点击 <strong>📎 课件页/文件</strong> 直接将某页 PPT/PDF/文档/照片作为文件输入给模型，也支持 <strong>Ctrl+V 粘贴截图</strong>，点击回复中的 <code>[文档 第X页]</code> 可一键跳转原页。</p>
+          <p><strong>全库 RAG 知识库与多模态辅助已就绪</strong></p>
+          <p>已将整个资料库作为模型的先验知识：可直接提问「<strong>某内容在哪个文档第几页并帮我解答</strong>」，模型支持自主检索全库、精读例题续页并附可点击出处；也支持点 <strong>📎 课件页/文件</strong> 或 <strong>Ctrl+V</strong> 贴图提问。</p>
           ${!configured ? '<button id="ai-empty-config-btn" class="btn btn-primary btn-sm" type="button">⚙️ 配置 API 路由并拉取模型</button>' : ''}
         </div>
       `;
@@ -519,17 +544,20 @@ export class AiCornerWidget {
         : '';
 
     const isCurrentStreaming = this.isStreaming && msg.id === this.streamingMsgId;
+    const ragPanelHtml = this.buildRagPanelHtml(msg, isCurrentStreaming && !msg.content);
+
     el.innerHTML = `
       <div class="ai-msg-meta">
-        <span>${escapeHtml(msg.model ?? 'AI')}${isCurrentStreaming ? ' · 生成中…' : ''}</span>
+        <span>${escapeHtml(msg.model ?? 'AI')}${isCurrentStreaming ? (msg.content ? ' · 生成中…' : ' · 正在检索知识库…') : ''}</span>
         <button type="button" class="btn btn-sm btn-ghost ai-copy-btn">复制</button>
       </div>
+      <div class="ai-rag-slot">${ragPanelHtml}</div>
       <div class="ai-msg-body">${
         msg.content
           ? renderAiMarkdownToSafeHtml(msg.content, citations)
-          : '<span class="ai-thinking">正在结合课件资料思考…</span>'
+          : '<span class="ai-thinking">正在检索资料库并综合思考…</span>'
       }</div>
-      ${citationsHtml}
+      <div class="ai-citations-slot">${citationsHtml}</div>
     `;
 
     el.querySelector('.ai-copy-btn')?.addEventListener('click', () => {
@@ -538,7 +566,76 @@ export class AiCornerWidget {
       });
     });
 
-    el.querySelectorAll<HTMLButtonElement>('[data-ai-doc]').forEach((btn) => {
+    this.bindCitationButtons(el);
+
+    return el;
+  }
+
+  private buildRagPanelHtml(msg: AiChatMessage, defaultOpen: boolean): string {
+    const trace = msg.ragTrace ?? [];
+    const sources = msg.ragSources ?? [];
+    if (trace.length === 0 && sources.length === 0) {
+      return '';
+    }
+    const stepIcon = (t: string): string => {
+      if (t === 'catalog') {
+        return '📚';
+      }
+      if (t === 'read') {
+        return '📖';
+      }
+      if (t === 'expand') {
+        return '🔗';
+      }
+      return '🔍';
+    };
+
+    const traceHtml = trace
+      .map(
+        (s) => `
+        <div class="ai-rag-step">
+          <span class="ai-rag-step-icon">${stepIcon(s.type)}</span>
+          <span class="ai-rag-step-label">${escapeHtml(s.label)}</span>
+          ${s.detail ? `<span class="ai-rag-step-detail">${escapeHtml(s.detail)}</span>` : ''}
+        </div>
+      `,
+      )
+      .join('');
+
+    const sourcesHtml =
+      sources.length > 0
+        ? `<div class="ai-rag-sources">
+            ${sources
+              .map(
+                (src) => `
+              <button type="button" class="ai-rag-source-item" data-ai-doc="${escapeHtml(src.docId)}" data-ai-page="${src.pageNumber}" title="点击跳转至原页">
+                <div class="ai-rag-source-top">
+                  <strong>${escapeHtml(src.docName)} · 第 ${src.pageNumber} 页</strong>
+                  <span class="ai-rag-source-tag">${escapeHtml(src.sourceLabel)}${src.score !== undefined ? ` · ${src.score}分` : ''}</span>
+                </div>
+                <div class="ai-rag-source-excerpt">${escapeHtml(src.excerpt)}</div>
+              </button>
+            `,
+              )
+              .join('')}
+          </div>`
+        : '';
+
+    return `
+      <details class="ai-rag-panel" ${defaultOpen ? 'open' : ''}>
+        <summary class="ai-rag-summary">
+          <span>📚 RAG 知识库检索溯源：参考 <strong>${sources.length}</strong> 页 · ${trace.length} 步检索</span>
+        </summary>
+        <div class="ai-rag-content">
+          ${traceHtml}
+          ${sourcesHtml}
+        </div>
+      </details>
+    `;
+  }
+
+  private bindCitationButtons(root: HTMLElement): void {
+    root.querySelectorAll<HTMLButtonElement>('[data-ai-doc]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const docId = btn.dataset.aiDoc;
         const page = Number(btn.dataset.aiPage);
@@ -547,8 +644,6 @@ export class AiCornerWidget {
         }
       });
     });
-
-    return el;
   }
 
   private bindDrawerEvents(): void {
@@ -603,10 +698,24 @@ export class AiCornerWidget {
       }
     });
 
-    container.querySelector<HTMLInputElement>('#ai-ctx-lib')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.library.updateAiConfig({ useLibraryContext: checked });
+    container.querySelector<HTMLSelectElement>('#ai-rag-scope')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value as RagScope;
+      void this.library
+        .updateAiConfig({
+          ragScope: val,
+          useLibraryContext: val !== 'off',
+        })
+        .then(() => {
+          this.render();
+        });
     });
+
+    container
+      .querySelector<HTMLInputElement>('#ai-rag-agentic')
+      ?.addEventListener('change', (e) => {
+        const checked = (e.target as HTMLInputElement).checked;
+        void this.library.updateAiConfig({ ragAgenticMode: checked });
+      });
 
     container.querySelector<HTMLInputElement>('#ai-ctx-page')?.addEventListener('change', (e) => {
       const checked = (e.target as HTMLInputElement).checked;
@@ -620,7 +729,11 @@ export class AiCornerWidget {
         const q = this.host.getCurrentQuery().trim();
         const openPage = this.host.getCurrentOpenPageInfo();
         let prompt = '';
-        if (kind === 'short') {
+        if (kind === 'locate') {
+          prompt = q
+            ? `请先在整个资料库中帮我定位关于「${q}」的内容分别位于哪几份文档的第几页（用 [文档名 第X页] 列出清单），再结合原文内容详细解答我的问题。`
+            : '请结合当前资料库目录，帮我梳理各份课件/文档分别涵盖的核心章节与重点例题位置，并列出 [文档名 第X页] 导航。';
+        } else if (kind === 'short') {
           prompt = q
             ? `请结合课程资料，按简答题标准得分点精炼回答：「${q}」（分条列出定义、原理、特点/优缺点并标注页码出处）。`
             : openPage
@@ -954,28 +1067,36 @@ export class AiCornerWidget {
     const historySnapshot = [...this.library.aiMessages];
     await this.library.appendAiMessage(userMsg);
 
-    const contextPages = this.host.getContextPagesForPrompt(displayPrompt);
+    const openPage = this.host.getCurrentOpenPageInfo();
+    const effectiveRagScope: RagScope = ai.ragScope ?? (ai.useLibraryContext ? 'active' : 'off');
+
+    const ragResult = retrieveRagContext(this.library, {
+      prompt: displayPrompt,
+      scope: effectiveRagScope,
+      maxPages: Math.max(4, ai.maxContextPages),
+      includeCurrentPage: ai.includeCurrentPage,
+      currentPage: openPage ? { docId: openPage.docId, pageNumber: openPage.pageNumber } : null,
+    });
+    const ragToolkit =
+      effectiveRagScope !== 'off' ? createRagToolkit(this.library, effectiveRagScope) : undefined;
+
     const citationMap = new Map<string, AiCitation>();
-    for (const p of attachedPages) {
-      if (!p.docId.startsWith('temp-attach::')) {
-        citationMap.set(`${p.docId}#${p.pageNumber}`, {
-          docId: p.docId,
-          docName: p.docName,
-          pageNumber: p.pageNumber,
-        });
+    const addCitation = (docId: string, docName: string, pageNumber: number): void => {
+      if (docId.startsWith('temp-attach::')) {
+        return;
       }
-    }
-    for (const p of contextPages) {
-      const k = `${p.docId}#${p.pageNumber}`;
+      const k = `${docId}#${pageNumber}`;
       if (!citationMap.has(k)) {
-        citationMap.set(k, {
-          docId: p.docId,
-          docName: p.docName,
-          pageNumber: p.pageNumber,
-        });
+        citationMap.set(k, { docId, docName, pageNumber });
       }
+    };
+
+    for (const p of attachedPages) {
+      addCitation(p.docId, p.docName, p.pageNumber);
     }
-    const citations = Array.from(citationMap.values());
+    for (const p of ragResult.contextPages) {
+      addCitation(p.docId, p.docName, p.pageNumber);
+    }
 
     const assistantId = `a-${now + 1}`;
     const assistantMsg: AiChatMessage = {
@@ -984,7 +1105,9 @@ export class AiCornerWidget {
       content: '',
       createdAt: now + 1,
       model: ai.selectedModel,
-      citations,
+      citations: Array.from(citationMap.values()),
+      ragTrace: [...ragResult.traceSteps],
+      ragSources: [...ragResult.sources],
     };
     await this.library.appendAiMessage(assistantMsg);
 
@@ -1000,7 +1123,27 @@ export class AiCornerWidget {
         images: attachedImages,
         attachedPages,
         history: historySnapshot,
-        contextPages,
+        contextPages: ragResult.contextPages,
+        catalogSummary: ragResult.catalogSummary,
+        ragToolkit,
+        onRagStep: (step, addedSources) => {
+          assistantMsg.ragTrace = [...(assistantMsg.ragTrace ?? []), step];
+          const existingSrcKeys = new Set(
+            (assistantMsg.ragSources ?? []).map((s) => `${s.docId}#${s.pageNumber}`),
+          );
+          const nextSources = [...(assistantMsg.ragSources ?? [])];
+          for (const src of addedSources) {
+            addCitation(src.docId, src.docName, src.pageNumber);
+            const k = `${src.docId}#${src.pageNumber}`;
+            if (!existingSrcKeys.has(k)) {
+              existingSrcKeys.add(k);
+              nextSources.push(src);
+            }
+          }
+          assistantMsg.ragSources = nextSources;
+          assistantMsg.citations = Array.from(citationMap.values());
+          this.updateStreamingMessageDom(assistantMsg);
+        },
         signal: this.abortController.signal,
         onToken: (partial) => {
           assistantMsg.content = partial;
@@ -1030,21 +1173,41 @@ export class AiCornerWidget {
   private updateStreamingMessageDom(msg: AiChatMessage): void {
     const box = this.container?.querySelector<HTMLElement>('#ai-messages-box');
     const msgEl = box?.querySelector<HTMLElement>(`[data-msg-id="${msg.id}"]`);
-    const body = msgEl?.querySelector<HTMLElement>('.ai-msg-body');
+    if (!msgEl) {
+      return;
+    }
+
+    const ragSlot = msgEl.querySelector<HTMLElement>('.ai-rag-slot');
+    if (ragSlot) {
+      ragSlot.innerHTML = this.buildRagPanelHtml(msg, !msg.content);
+      this.bindCitationButtons(ragSlot);
+    }
+
+    const body = msgEl.querySelector<HTMLElement>('.ai-msg-body');
     if (body) {
-      body.innerHTML = renderAiMarkdownToSafeHtml(msg.content, msg.citations ?? []);
-      body.querySelectorAll<HTMLButtonElement>('[data-ai-doc]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const docId = btn.dataset.aiDoc;
-          const page = Number(btn.dataset.aiPage);
-          if (docId && Number.isFinite(page)) {
-            this.host.onJumpToCitation(docId, page);
-          }
-        });
-      });
-      if (box) {
-        box.scrollTop = box.scrollHeight;
-      }
+      body.innerHTML = msg.content
+        ? renderAiMarkdownToSafeHtml(msg.content, msg.citations ?? [])
+        : '<span class="ai-thinking">正在检索资料库并综合思考…</span>';
+      this.bindCitationButtons(body);
+    }
+
+    const citations = msg.citations ?? [];
+    const citeSlot = msgEl.querySelector<HTMLElement>('.ai-citations-slot');
+    if (citeSlot && citations.length > 0) {
+      citeSlot.innerHTML = `<div class="ai-msg-citations">
+        <span class="ai-cite-label">参考页：</span>
+        ${citations
+          .map(
+            (c) =>
+              `<button type="button" class="ai-cite-btn" data-ai-doc="${escapeHtml(c.docId)}" data-ai-page="${c.pageNumber}">${escapeHtml(c.docName)} P${c.pageNumber}</button>`,
+          )
+          .join('')}
+      </div>`;
+      this.bindCitationButtons(citeSlot);
+    }
+
+    if (box) {
+      box.scrollTop = box.scrollHeight;
     }
   }
 }

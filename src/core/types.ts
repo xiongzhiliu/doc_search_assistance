@@ -234,6 +234,23 @@ export interface ImportProgress {
 }
 
 export type AiPresetMode = 'balanced' | 'short-answer' | 'calculation' | 'custom';
+export type RagScope = 'active' | 'all' | 'off';
+
+export interface RagTraceStep {
+  type: 'catalog' | 'search' | 'read' | 'expand';
+  label: string;
+  detail?: string;
+}
+
+export interface RagRetrievedSource {
+  docId: string;
+  docName: string;
+  pageNumber: number;
+  score?: number;
+  sourceLabel: string;
+  excerpt: string;
+  examTags?: PageExamTag[];
+}
 
 export interface AiProviderProfile {
   id: string;
@@ -263,6 +280,10 @@ export interface AiConfig {
   maxContextPages: number;
   /** 自动结合资料库检索结果回答 */
   useLibraryContext: boolean;
+  /** RAG 知识库范围：'active' 当前资料库 / 'all' 全部资料库 / 'off' 关闭 */
+  ragScope?: RagScope;
+  /** 启用模型自主多轮检索（Agentic RAG：模型可主动搜索全库与精读指定页，不支持工具调用的模型自动平滑降级） */
+  ragAgenticMode?: boolean;
   /** 附带当前正在阅读的页面文本 */
   includeCurrentPage: boolean;
   /** 回答风格预设 */
@@ -304,6 +325,9 @@ export interface AiChatMessage {
   createdAt: number;
   model?: string;
   citations?: AiCitation[];
+  /** RAG 知识库检索轨迹与召回来源（用于前端可折叠展示检索溯源） */
+  ragTrace?: RagTraceStep[];
+  ragSources?: RagRetrievedSource[];
   images?: AiImageAttachment[];
   attachedPages?: Array<{
     docId: string;

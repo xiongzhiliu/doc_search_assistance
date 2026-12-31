@@ -5,7 +5,10 @@ import type {
   AiImageAttachment,
   AiPageAttachment,
   AiPresetMode,
+  RagRetrievedSource,
+  RagTraceStep,
 } from '../core/types';
+import type { RagToolkit } from './ragEngine';
 
 export interface AiContextPage {
   docId: string;
@@ -187,10 +190,101 @@ function buildContextBlock(contextPages: readonly AiContextPage[]): string {
 export type AiMessageContentPart =
   { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
 
-export interface AiOutboundMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string | AiMessageContentPart[];
+export interface AiToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
 }
+
+export interface AiOutboundMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | AiMessageContentPart[] | null;
+  tool_calls?: AiToolCall[];
+  tool_call_id?: string;
+}
+
+export const RAG_TOOL_DEFINITIONS = [
+  {
+    type: 'function' as const,
+    function: {
+      name: 'search_knowledge_base',
+      description:
+        '在用户的本地离线资料库（PDF / PPTX / DOCX / 照片 OCR / TXT）中检索与关键词或问题最相关的页面，返回文档名、页码与原文片段。用于定位某知识点在哪份文件第几页，或补充更多证据。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description:
+              '检索关键词或简短概念短语（中英文均可，例如“自由空间路径损耗 例题”或“OFDM 循环前缀”）',
+          },
+          mode: {
+            type: 'string',
+            enum: ['hybrid', 'exact', 'semantic'],
+            description: 'hybrid（默认，混合语义与精确）、exact（精确子串）、semantic（语义联想）',
+          },
+          exam_filter: {
+            type: 'string',
+            enum: ['all', 'example-calc', 'short-answer', 'formula'],
+            description:
+              '可按考题类型筛选：all 全部、example-calc 例题计算页、short-answer 简答要点页、formula 含公式页',
+          },
+          limit: {
+            type: 'integer',
+            description: '返回最多几页（1-8，默认 5）',
+          },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    function: {
+      name: 'read_document_pages',
+      description:
+        '精读本地资料库中某份文档的指定连续页完整正文（每次最多 3 页），适用于查看完整例题步骤、跨页推导或详细定义。',
+      parameters: {
+        type: 'object',
+        properties: {
+          doc_name: {
+            type: 'string',
+            description: '文档文件名或其关键词片段（如“第3章”或完整文件名）',
+          },
+          start_page: {
+            type: 'integer',
+            description: '起始页码（从 1 开始）',
+          },
+          end_page: {
+            type: 'integer',
+            description: '结束页码（可选，默认等于 start_page，最多连续读 3 页）',
+          },
+        },
+        required: ['doc_name', 'start_page'],
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    function: {
+      name: 'list_library_documents',
+      description:
+        '列出当前资料库中的全部文档清单（或按文件名关键词筛选），用于快速判断哪份文件包含目标章节。',
+      parameters: {
+        type: 'object',
+        properties: {
+          keyword: {
+            type: 'string',
+            description: '可选：按文件名关键词筛选',
+          },
+        },
+      },
+    },
+  },
+] as const;
 
 export interface StreamChatParams {
   config: AiConfig;
@@ -199,6 +293,9 @@ export interface StreamChatParams {
   attachedPages?: readonly AiPageAttachment[];
   history: readonly AiChatMessage[];
   contextPages: readonly AiContextPage[];
+  catalogSummary?: string;
+  ragToolkit?: RagToolkit;
+  onRagStep?: (step: RagTraceStep, addedSources: readonly RagRetrievedSource[]) => void;
   signal?: AbortSignal;
   onToken: (partialText: string) => void;
 }
@@ -275,9 +372,37 @@ export function buildChatPayloadMessages(params: {
   attachedPages?: readonly AiPageAttachment[];
   history: readonly AiChatMessage[];
   contextPages: readonly AiContextPage[];
+  catalogSummary?: string;
+  enableRagTools?: boolean;
 }): AiOutboundMessage[] {
-  const { config, userPrompt, images, attachedPages, history, contextPages } = params;
-  const systemPrompt = getPresetSystemPrompt(config.presetMode, config.customSystemPrompt);
+  const {
+    config,
+    userPrompt,
+    images,
+    attachedPages,
+    history,
+    contextPages,
+    catalogSummary,
+    enableRagTools,
+  } = params;
+  const baseSystemPrompt = getPresetSystemPrompt(config.presetMode, config.customSystemPrompt);
+  const ragInstructions: string[] = [baseSystemPrompt];
+
+  if (catalogSummary) {
+    ragInstructions.push(
+      [
+        '【本地资料库 RAG 先验知识规范】',
+        '- 你已接入用户的本地课程资料库（包含 PDF、PPTX、DOCX、照片 OCR 与文本笔记）。',
+        '- 回答问题时，请同时做到：(1) 明确指出目标知识点/公式/例题位于哪份文档的哪一页，严格使用 [文档名 第X页] 格式以便用户一键跳转；(2) 结合检索到的原文内容完整、准确地解答问题，不编造资料中不存在的页码。',
+        enableRagTools
+          ? '- 如果首轮预检索的片段不够完整、需要对比其他章节、查找某例题的下一页解答，或用户询问“某内容在哪个文件/第几页”，请主动调用 search_knowledge_base / read_document_pages / list_library_documents 工具深入查阅后再作答；若已有片段足够完整，可直接作答。'
+          : '- 请充分综合下方的知识库目录与已检索片段作答；若资料库中确实未提及，请如实说明再补充学科通用解释。',
+      ].join('\n'),
+      catalogSummary,
+    );
+  }
+
+  const systemPrompt = ragInstructions.join('\n\n');
   const attachedBlock = buildAttachedPagesBlock(attachedPages);
   const contextBlock = buildContextBlock(contextPages);
 
@@ -401,42 +526,24 @@ export function captureCanvasToAttachment(
   };
 }
 
-/**
- * 调用用户配置的 OpenAI 兼容 /chat/completions 接口，支持多模态图片输入、流式输出与非流式自动降级。
- */
-export async function streamAiChat(params: StreamChatParams): Promise<string> {
-  const { config, userPrompt, images, attachedPages, history, contextPages, signal, onToken } =
-    params;
-  const base = normalizeApiBaseUrl(config.apiBaseUrl);
-  if (!base) {
-    throw new Error('尚未配置模型 API 路由，请点击右上角齿轮图标打开设置。');
-  }
-  if (!config.selectedModel.trim()) {
-    throw new Error('尚未选择模型，请在设置中拉取或填写模型名称。');
-  }
-
-  const endpoint = `${base}/chat/completions`;
-  const messages = buildChatPayloadMessages({
-    config,
-    userPrompt,
-    images,
-    attachedPages,
-    history,
-    contextPages,
-  });
-
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...buildAuthHeaders(config.apiKey),
-  };
-
+async function executeStreamRequest(params: {
+  endpoint: string;
+  headers: Record<string, string>;
+  model: string;
+  temperature: number;
+  messages: readonly AiOutboundMessage[];
+  hasImages: boolean;
+  signal?: AbortSignal;
+  onToken: (partialText: string) => void;
+}): Promise<string> {
+  const { endpoint, headers, model, temperature, messages, hasImages, signal, onToken } = params;
   const res = await fetch(endpoint, {
     method: 'POST',
     headers,
     signal,
     body: JSON.stringify({
-      model: config.selectedModel.trim(),
-      temperature: config.temperature,
+      model,
+      temperature,
       stream: true,
       messages,
     }),
@@ -444,9 +551,6 @@ export async function streamAiChat(params: StreamChatParams): Promise<string> {
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => '');
-    const hasImages =
-      Boolean(images && images.length > 0) ||
-      Boolean(attachedPages?.some((p) => p.includeImage && p.imageDataUrl));
     const visionHint =
       hasImages && /(?:image|vision|multimodal|content|array|unsupported)/i.test(errBody)
         ? '\n提示：当前所选模型可能不支持图片输入，请在顶部切换视觉/多模态模型，或取消勾选附件页的“附带截图”后重试。'
@@ -457,7 +561,6 @@ export async function streamAiChat(params: StreamChatParams): Promise<string> {
   }
 
   const contentType = res.headers.get('content-type') ?? '';
-  // 非流式 JSON 响应兜底
   if (contentType.includes('application/json') || !res.body) {
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -486,10 +589,7 @@ export async function streamAiChat(params: StreamChatParams): Promise<string> {
 
     for (const rawLine of lines) {
       const line = rawLine.trim();
-      if (!line || line.startsWith(':')) {
-        continue;
-      }
-      if (!line.startsWith('data:')) {
+      if (!line || line.startsWith(':') || !line.startsWith('data:')) {
         continue;
       }
       const dataStr = line.slice(5).trim();
@@ -516,6 +616,172 @@ export async function streamAiChat(params: StreamChatParams): Promise<string> {
   }
 
   return accumulated || '（模型未返回文本内容）';
+}
+
+/**
+ * 调用用户配置的 OpenAI 兼容 /chat/completions 接口：
+ * - 支持本地资料库 RAG（全库目录 + 多路语义召回 + 相邻例题续页扩展）
+ * - 支持 Agentic RAG 自主多轮检索（模型可主动调用本地查库/精读页工具，最多 3 轮；若所选模型不支持 tools 参数则无缝降级为标准流式 RAG）
+ * - 支持多模态图片输入、流式输出与非流式自动降级
+ */
+export async function streamAiChat(params: StreamChatParams): Promise<string> {
+  const {
+    config,
+    userPrompt,
+    images,
+    attachedPages,
+    history,
+    contextPages,
+    catalogSummary,
+    ragToolkit,
+    onRagStep,
+    signal,
+    onToken,
+  } = params;
+  const base = normalizeApiBaseUrl(config.apiBaseUrl);
+  if (!base) {
+    throw new Error('尚未配置模型 API 路由，请点击右上角齿轮图标打开设置。');
+  }
+  if (!config.selectedModel.trim()) {
+    throw new Error('尚未选择模型，请在设置中拉取或填写模型名称。');
+  }
+
+  const endpoint = `${base}/chat/completions`;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...buildAuthHeaders(config.apiKey),
+  };
+  const hasImages =
+    Boolean(images && images.length > 0) ||
+    Boolean(attachedPages?.some((p) => p.includeImage && p.imageDataUrl));
+  const useAgenticTools = Boolean(ragToolkit && config.ragAgenticMode !== false);
+
+  const messages = buildChatPayloadMessages({
+    config,
+    userPrompt,
+    images,
+    attachedPages,
+    history,
+    contextPages,
+    catalogSummary: catalogSummary ?? ragToolkit?.catalogSummary,
+    enableRagTools: useAgenticTools,
+  });
+
+  // Agentic RAG：允许模型自主发起最多 3 轮本地资料库搜索与精读，不支持 tools 的模型自动平滑回退到直接流式 RAG
+  if (useAgenticTools && ragToolkit) {
+    const workingMessages: AiOutboundMessage[] = [...messages];
+    const maxToolRounds = 3;
+    let toolsSupported = true;
+    let invokedAnyTool = false;
+
+    for (let round = 0; round < maxToolRounds; round += 1) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        signal,
+        body: JSON.stringify({
+          model: config.selectedModel.trim(),
+          temperature: config.temperature,
+          stream: false,
+          messages: workingMessages,
+          tools: RAG_TOOL_DEFINITIONS,
+          tool_choice: 'auto',
+        }),
+      });
+
+      if (!res.ok) {
+        if (
+          !invokedAnyTool &&
+          (res.status === 400 || res.status === 404 || res.status === 422 || res.status === 501)
+        ) {
+          toolsSupported = false;
+          break;
+        }
+        const errBody = await res.text().catch(() => '');
+        throw new Error(
+          `模型接口返回 HTTP ${res.status}${errBody ? `：${errBody.slice(0, 240)}` : ''}`,
+        );
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{
+          message?: {
+            role?: string;
+            content?: string | null;
+            tool_calls?: AiToolCall[];
+          };
+        }>;
+        message?: { content?: string | null; tool_calls?: AiToolCall[] };
+      };
+      const assistantMessage = data.choices?.[0]?.message ?? data.message;
+      const toolCalls = assistantMessage?.tool_calls;
+
+      if (!toolCalls || toolCalls.length === 0) {
+        const directContent = assistantMessage?.content ?? '';
+        if (directContent.trim()) {
+          onToken(directContent);
+          return directContent;
+        }
+        break;
+      }
+
+      invokedAnyTool = true;
+      workingMessages.push({
+        role: 'assistant',
+        content: assistantMessage.content ?? null,
+        tool_calls: toolCalls,
+      });
+
+      for (const tc of toolCalls.slice(0, 4)) {
+        const execResult = ragToolkit.executeToolCall(tc.function.name, tc.function.arguments);
+        onRagStep?.(execResult.traceStep, execResult.addedSources);
+        workingMessages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: execResult.content,
+        });
+      }
+    }
+
+    if (toolsSupported && invokedAnyTool) {
+      // 模型已完成多轮主动查库，最后一步流式输出综合解答
+      return executeStreamRequest({
+        endpoint,
+        headers,
+        model: config.selectedModel.trim(),
+        temperature: config.temperature,
+        messages: workingMessages,
+        hasImages,
+        signal,
+        onToken,
+      });
+    }
+  }
+
+  // 标准快速 RAG 流式输出（或模型不支持 tools 时的无感平滑降级）
+  const fallbackMessages = useAgenticTools
+    ? buildChatPayloadMessages({
+        config,
+        userPrompt,
+        images,
+        attachedPages,
+        history,
+        contextPages,
+        catalogSummary: catalogSummary ?? ragToolkit?.catalogSummary,
+        enableRagTools: false,
+      })
+    : messages;
+
+  return executeStreamRequest({
+    endpoint,
+    headers,
+    model: config.selectedModel.trim(),
+    temperature: config.temperature,
+    messages: fallbackMessages,
+    hasImages,
+    signal,
+    onToken,
+  });
 }
 
 function escapeHtml(text: string): string {
@@ -562,7 +828,7 @@ export function renderAiMarkdownToSafeHtml(
           c.pageNumber === pageNum &&
           (c.docName === rawName ||
             c.docName.includes(rawName) ||
-            rawName.includes(c.docName.replace(/\.pdf$/i, ''))),
+            rawName.includes(c.docName.replace(/\.(pdf|pptx?|docx?|txt|md)$/i, ''))),
       );
       if (!matched) {
         return `<span class="ai-cite-static">${full}</span>`;
