@@ -11,6 +11,8 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const naturalNameCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+
 interface DraftPhotoItem {
   id: string;
   name: string;
@@ -18,6 +20,8 @@ interface DraftPhotoItem {
   aspectRatio: number;
   manualNote: string;
 }
+
+type PhotoPreviewMode = 'grid' | 'large' | 'list';
 
 async function compressPhotoForLibrary(
   file: File,
@@ -76,8 +80,9 @@ export interface CustomDocModalCallbacks {
 
 /**
  * 在当前资料库中自定义新建一个多照片文件（或向已有照片文档追加照片）：
- * - 支持多选照片、拖拽图片、Ctrl+V 直接粘贴截图
- * - 支持调整照片顺序、为单张照片填写备注/关键词
+ * - 默认宽屏大卡片清晰预览（完整无裁剪），支持一键切换「大卡片 / 超大单列 / 紧凑列表」
+ * - 点击任意照片直接打开全屏高清灯箱预览（支持 ← / → 方向键翻看、灯箱内直接前移/后移/删除）
+ * - 支持鼠标直接拖拽卡片排序、按文件名自然排序、一键反转顺序与输入目标页码直达重排
  * - 支持创建后自动执行本地离线中英文 OCR，立即可进行精确语句与语义搜索
  */
 export async function renderCustomPhotoDocModal(
@@ -92,15 +97,36 @@ export async function renderCustomPhotoDocModal(
 
   let draftName = appendTargetDoc?.name ?? '';
   let runOcr = ocrAvail.available;
+  let previewMode: PhotoPreviewMode = 'grid';
   let items: DraftPhotoItem[] = [];
   let isSaving = false;
+  let draggedPhotoId: string | null = null;
+  let lightboxIndex: number | null = null;
+
+  const moveItemToIndex = (fromIdx: number, toIdx: number): void => {
+    if (
+      fromIdx < 0 ||
+      fromIdx >= items.length ||
+      toIdx < 0 ||
+      toIdx >= items.length ||
+      fromIdx === toIdx
+    ) {
+      return;
+    }
+    const [moved] = items.splice(fromIdx, 1);
+    if (moved) {
+      items.splice(toIdx, 0, moved);
+    }
+  };
 
   const addFiles = async (files: readonly File[]): Promise<void> => {
     const imgFiles = files.filter((f) => f.type.startsWith('image/'));
     if (imgFiles.length === 0) {
       return;
     }
-    for (const file of imgFiles) {
+    // 批量选择时先按文件名自然数字序排列，避免系统乱序返回
+    const sorted = [...imgFiles].sort((a, b) => naturalNameCollator.compare(a.name, b.name));
+    for (const file of sorted) {
       try {
         const res = await compressPhotoForLibrary(file);
         items.push({
@@ -137,39 +163,208 @@ export async function renderCustomPhotoDocModal(
     }
   };
 
+  const handleKeydown = (e: KeyboardEvent): void => {
+    if (lightboxIndex === null) {
+      return;
+    }
+    const activeEl = document.activeElement;
+    const isTyping =
+      activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      lightboxIndex = null;
+      renderLightbox();
+      return;
+    }
+    if (isTyping) {
+      return;
+    }
+    if (e.key === 'ArrowLeft' && lightboxIndex > 0) {
+      e.preventDefault();
+      lightboxIndex -= 1;
+      renderLightbox();
+    } else if (e.key === 'ArrowRight' && lightboxIndex < items.length - 1) {
+      e.preventDefault();
+      lightboxIndex += 1;
+      renderLightbox();
+    }
+  };
+
   const cleanupAndClose = (): void => {
     window.removeEventListener('paste', handlePaste);
+    window.removeEventListener('keydown', handleKeydown, true);
     callbacks.onClose();
   };
 
   window.addEventListener('paste', handlePaste);
+  window.addEventListener('keydown', handleKeydown, true);
+
+  const renderLightbox = (): void => {
+    const host = modalRoot.querySelector<HTMLElement>('#photo-lightbox-host');
+    if (!host) {
+      return;
+    }
+    if (lightboxIndex === null || lightboxIndex < 0 || lightboxIndex >= items.length) {
+      lightboxIndex = null;
+      host.innerHTML = '';
+      host.classList.add('hidden');
+      return;
+    }
+
+    const idx = lightboxIndex;
+    const item = items[idx];
+    if (!item) {
+      lightboxIndex = null;
+      host.innerHTML = '';
+      host.classList.add('hidden');
+      return;
+    }
+
+    host.classList.remove('hidden');
+    host.innerHTML = `
+      <div class="photo-lightbox-backdrop" id="photo-lightbox-bg">
+        <div class="photo-lightbox-dialog">
+          <div class="photo-lightbox-header">
+            <div class="photo-lightbox-title">
+              <span class="badge badge-info">第 ${idx + 1} / ${items.length} 页</span>
+              <strong>${escapeHtml(item.name)}</strong>
+            </div>
+            <div class="photo-lightbox-actions">
+              <button type="button" class="btn btn-sm" id="lb-prev" ${idx === 0 ? 'disabled' : ''} title="快捷键 ←">← 上一张</button>
+              <button type="button" class="btn btn-sm" id="lb-next" ${idx >= items.length - 1 ? 'disabled' : ''} title="快捷键 →">下一张 →</button>
+              <button type="button" class="btn btn-sm" id="lb-move-left" ${idx === 0 ? 'disabled' : ''} title="将当前照片往前排一页">⬅️ 页序前移</button>
+              <button type="button" class="btn btn-sm" id="lb-move-right" ${idx >= items.length - 1 ? 'disabled' : ''} title="将当前照片往后排一页">页序后移 ➡️</button>
+              <button type="button" class="btn btn-sm btn-danger" id="lb-delete">删除本页</button>
+              <button type="button" class="btn btn-sm btn-primary" id="lb-close">关闭预览 (Esc)</button>
+            </div>
+          </div>
+
+          <div class="photo-lightbox-stage">
+            <img class="photo-lightbox-img" src="${item.dataUrl}" alt="${escapeHtml(item.name)}" />
+          </div>
+
+          <div class="photo-lightbox-footer">
+            <label class="form-label" for="lb-note-input" style="margin: 0; white-space: nowrap;">本页备注/关键词：</label>
+            <input
+              id="lb-note-input"
+              class="form-input"
+              type="text"
+              value="${escapeHtml(item.manualNote)}"
+              placeholder="可在此直接补充本页的手写公式或关键词…"
+            />
+          </div>
+        </div>
+      </div>
+    `;
+
+    host.querySelector('#lb-close')?.addEventListener('click', () => {
+      lightboxIndex = null;
+      renderLightbox();
+    });
+    host.querySelector('#photo-lightbox-bg')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        lightboxIndex = null;
+        renderLightbox();
+      }
+    });
+    host.querySelector('#lb-prev')?.addEventListener('click', () => {
+      if (lightboxIndex !== null && lightboxIndex > 0) {
+        lightboxIndex -= 1;
+        renderLightbox();
+      }
+    });
+    host.querySelector('#lb-next')?.addEventListener('click', () => {
+      if (lightboxIndex !== null && lightboxIndex < items.length - 1) {
+        lightboxIndex += 1;
+        renderLightbox();
+      }
+    });
+    host.querySelector('#lb-move-left')?.addEventListener('click', () => {
+      if (lightboxIndex !== null && lightboxIndex > 0) {
+        moveItemToIndex(lightboxIndex, lightboxIndex - 1);
+        lightboxIndex -= 1;
+        render();
+      }
+    });
+    host.querySelector('#lb-move-right')?.addEventListener('click', () => {
+      if (lightboxIndex !== null && lightboxIndex < items.length - 1) {
+        moveItemToIndex(lightboxIndex, lightboxIndex + 1);
+        lightboxIndex += 1;
+        render();
+      }
+    });
+    host.querySelector('#lb-delete')?.addEventListener('click', () => {
+      if (lightboxIndex !== null) {
+        items.splice(lightboxIndex, 1);
+        if (items.length === 0) {
+          lightboxIndex = null;
+        } else if (lightboxIndex >= items.length) {
+          lightboxIndex = items.length - 1;
+        }
+        render();
+      }
+    });
+    const noteInp = host.querySelector<HTMLInputElement>('#lb-note-input');
+    noteInp?.addEventListener('input', () => {
+      item.manualNote = noteInp.value;
+      const cardNote = modalRoot.querySelector<HTMLInputElement>(
+        `[data-note-id="${CSS.escape(item.id)}"]`,
+      );
+      if (cardNote) {
+        cardNote.value = noteInp.value;
+      }
+    });
+  };
 
   const render = (): void => {
+    const prevScroll = modalRoot.querySelector<HTMLElement>('.photo-draft-scroll')?.scrollTop ?? 0;
+
     const listHtml =
       items.length === 0
-        ? '<div class="photo-drop-empty">还没有添加照片。可点击下方按钮多选、拖拽照片进来，或直接 <strong>Ctrl + V</strong> 粘贴截图。</div>'
-        : `<div class="photo-draft-list">
+        ? '<div class="photo-draft-empty">还没有添加照片。可点击上方按钮多选、直接拖入多张照片，或按 <strong>Ctrl + V</strong> 粘贴截图。<br />导入后支持<strong>大图清晰预览、点击全屏高清核对（←/→ 翻页）、鼠标直接拖拽卡片排序</strong>。</div>'
+        : `<div class="photo-draft-scroll photo-draft-${previewMode}">
             ${items
               .map(
                 (it, idx) => `
-              <div class="photo-draft-row" data-photo-id="${escapeHtml(it.id)}">
-                <img class="photo-draft-thumb" src="${it.dataUrl}" alt="${escapeHtml(it.name)}" />
-                <div class="photo-draft-info">
-                  <div class="photo-draft-title">第 ${idx + 1} 页 · ${escapeHtml(it.name)}</div>
+              <article class="photo-card photo-card-${previewMode}" draggable="true" data-photo-id="${escapeHtml(it.id)}" data-photo-idx="${idx}">
+                <div class="photo-card-head">
+                  <span class="photo-card-drag" title="按住此处拖动卡片调整顺序">⋮⋮</span>
+                  <label class="photo-order-wrap" title="可直接输入目标页码回车快速移动">
+                    <span>第</span>
+                    <input
+                      type="number"
+                      class="photo-order-input"
+                      min="1"
+                      max="${items.length}"
+                      value="${idx + 1}"
+                      data-jump-idx="${idx}"
+                    />
+                    <span>页</span>
+                  </label>
+                  <span class="photo-card-name" title="${escapeHtml(it.name)}">${escapeHtml(it.name)}</span>
+                  <div class="photo-card-ops">
+                    <button type="button" class="btn btn-sm btn-ghost" data-zoom-idx="${idx}" title="全屏高清大图预览">🔍</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-move-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="前移一页">${previewMode === 'grid' ? '←' : '↑'}</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-move-down="${idx}" ${idx === items.length - 1 ? 'disabled' : ''} title="后移一页">${previewMode === 'grid' ? '→' : '↓'}</button>
+                    <button type="button" class="btn btn-sm btn-ghost btn-danger-text" data-rm-photo="${escapeHtml(it.id)}" title="移除此照片">×</button>
+                  </div>
+                </div>
+                <div class="photo-card-body">
+                  <div class="photo-card-img-wrap" data-zoom-idx="${idx}" title="点击全屏高清查看（支持 ← / → 键切换并排序）">
+                    <img class="photo-card-img" src="${it.dataUrl}" alt="${escapeHtml(it.name)}" />
+                    <span class="photo-zoom-hint">点击放大查看</span>
+                  </div>
                   <input
                     class="form-input photo-note-input"
                     type="text"
                     data-note-id="${escapeHtml(it.id)}"
                     value="${escapeHtml(it.manualNote)}"
-                    placeholder="可选：补充手写公式关键字/例题标题（帮助语义与语句直达）"
+                    placeholder="可选：补充本页手写公式/例题关键词（助检索直达）"
                   />
                 </div>
-                <div class="photo-draft-btns">
-                  <button type="button" class="btn btn-sm btn-ghost" data-move-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="上移">↑</button>
-                  <button type="button" class="btn btn-sm btn-ghost" data-move-down="${idx}" ${idx === items.length - 1 ? 'disabled' : ''} title="下移">↓</button>
-                  <button type="button" class="btn btn-sm btn-ghost btn-danger-text" data-rm-photo="${escapeHtml(it.id)}" title="移除">×</button>
-                </div>
-              </div>
+              </article>
             `,
               )
               .join('')}
@@ -177,40 +372,57 @@ export async function renderCustomPhotoDocModal(
 
     modalRoot.innerHTML = `
       <div class="modal-backdrop" id="custom-doc-backdrop">
-        <div class="modal-card modal-card-wide">
+        <div class="modal-card modal-card-xl" id="custom-doc-card">
           <div class="modal-header">
             <h2 class="modal-title">${isAppend ? `📸 追加照片到「${escapeHtml(appendTargetDoc?.name ?? '')}」` : `📸 新建自定义照片文档（归属：${escapeHtml(activeLib.name)}）`}</h2>
             <button id="modal-close" class="btn btn-sm btn-ghost" type="button">关闭</button>
           </div>
 
-          ${
-            !isAppend
-              ? `
-              <div class="form-field">
-                <label class="form-label" for="custom-doc-name">自定义文件名称</label>
-                <input
-                  id="custom-doc-name"
-                  class="form-input"
-                  type="text"
-                  maxlength="60"
-                  value="${escapeHtml(draftName)}"
-                  placeholder="例如：考前手写公式集、板书例题汇总、历年计算真题拍照"
-                />
-              </div>
-            `
-              : ''
-          }
-
-          <div class="form-field">
+          <div class="photo-top-controls">
+            ${
+              !isAppend
+                ? `
+                <div class="photo-name-field">
+                  <label class="form-label" for="custom-doc-name" style="margin: 0; white-space: nowrap;">文档名称</label>
+                  <input
+                    id="custom-doc-name"
+                    class="form-input"
+                    type="text"
+                    maxlength="60"
+                    value="${escapeHtml(draftName)}"
+                    placeholder="例如：考前手写公式集、板书例题汇总、计算真题拍照"
+                  />
+                </div>
+              `
+                : ''
+            }
             <div class="photo-upload-bar" id="photo-drop-zone">
               <input id="custom-photo-input" class="sr-only" type="file" accept="image/*" multiple />
-              <button id="btn-pick-photos" class="btn btn-primary btn-sm" type="button">+ 选择多张照片 / 截图</button>
-              <span class="form-hint" style="margin: 0;">支持 JPG / PNG / WebP，可拖拽多图到此处或直接 Ctrl+V 粘贴（已添加 ${items.length} 张）</span>
+              <button id="btn-pick-photos" class="btn btn-primary btn-sm" type="button">+ 添加照片 / 截图</button>
+              <span class="photo-upload-hint">已添加 <strong>${items.length}</strong> 张 · 支持拖拽图片到窗口或 <code>Ctrl+V</code> 粘贴 · 拖动卡片或点击照片可放大核对顺序</span>
+              ${
+                items.length > 0
+                  ? `
+                  <div class="photo-toolbar-right">
+                    <button id="btn-sort-natural" class="btn btn-sm" type="button" title="按文件名中的数字自然顺序排列（如 2 在 10 前面）">🔤 按文件名排序</button>
+                    <button id="btn-sort-reverse" class="btn btn-sm" type="button" title="一键首尾倒置全部照片顺序">⇅ 反转顺序</button>
+                    <div class="mode-pills" role="group" aria-label="预览尺寸">
+                      <button type="button" class="mode-pill ${previewMode === 'grid' ? 'active' : ''}" data-pview="grid">大卡片</button>
+                      <button type="button" class="mode-pill ${previewMode === 'large' ? 'active' : ''}" data-pview="large">超大单列</button>
+                      <button type="button" class="mode-pill ${previewMode === 'list' ? 'active' : ''}" data-pview="list">紧凑列表</button>
+                    </div>
+                  </div>
+                `
+                  : ''
+              }
             </div>
+          </div>
+
+          <div class="photo-draft-area">
             ${listHtml}
           </div>
 
-          <div class="form-field">
+          <div class="photo-modal-bottom">
             <label class="checkbox-label">
               <input id="custom-doc-ocr" type="checkbox" ${runOcr ? 'checked' : ''} ${ocrAvail.available ? '' : 'disabled'} />
               <span>${
@@ -219,26 +431,34 @@ export async function renderCustomPhotoDocModal(
                   : '未检测到本地 OCR 模型（仍可手动填写每页关键词/备注进行检索）'
               }</span>
             </label>
-          </div>
-
-          <div class="modal-footer">
-            <button id="modal-cancel" class="btn" type="button" ${isSaving ? 'disabled' : ''}>取消</button>
-            <button id="modal-create-custom-doc" class="btn btn-primary" type="button" ${items.length === 0 || isSaving ? 'disabled' : ''}>
-              ${isSaving ? '保存与 OCR 识别中…' : isAppend ? `确认追加 (${items.length} 页)` : `创建文件 (${items.length} 页)`}
-            </button>
+            <div class="modal-footer" style="margin-top: 0;">
+              <button id="modal-cancel" class="btn" type="button" ${isSaving ? 'disabled' : ''}>取消</button>
+              <button id="modal-create-custom-doc" class="btn btn-primary" type="button" ${items.length === 0 || isSaving ? 'disabled' : ''}>
+                ${isSaving ? '保存与 OCR 识别中…' : isAppend ? `确认追加 (${items.length} 页)` : `创建文件 (${items.length} 页)`}
+              </button>
+            </div>
           </div>
         </div>
+        <div id="photo-lightbox-host" class="hidden"></div>
       </div>
     `;
 
+    const scrollBox = modalRoot.querySelector<HTMLElement>('.photo-draft-scroll');
+    if (scrollBox && prevScroll > 0) {
+      scrollBox.scrollTop = prevScroll;
+    }
+
     bindEvents();
+    if (lightboxIndex !== null) {
+      renderLightbox();
+    }
   };
 
   const bindEvents = (): void => {
     modalRoot.querySelector('#modal-close')?.addEventListener('click', cleanupAndClose);
     modalRoot.querySelector('#modal-cancel')?.addEventListener('click', cleanupAndClose);
     modalRoot.querySelector('#custom-doc-backdrop')?.addEventListener('click', (e) => {
-      if (e.target === e.currentTarget && !isSaving) {
+      if (e.target === e.currentTarget && !isSaving && lightboxIndex === null) {
         cleanupAndClose();
       }
     });
@@ -266,22 +486,159 @@ export async function renderCustomPhotoDocModal(
       }
     });
 
+    // 整个弹窗卡片都支持拖入新照片文件（不影响内部卡片拖拽排序）
+    const modalCard = modalRoot.querySelector<HTMLElement>('#custom-doc-card');
     const dropZone = modalRoot.querySelector<HTMLElement>('#photo-drop-zone');
-    dropZone?.addEventListener('dragover', (e) => {
+    modalCard?.addEventListener('dragover', (e) => {
+      if (draggedPhotoId) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
-      dropZone.classList.add('drag-over');
+      dropZone?.classList.add('drag-over-img');
     });
-    dropZone?.addEventListener('dragleave', () => {
-      dropZone.classList.remove('drag-over');
+    modalCard?.addEventListener('dragleave', () => {
+      dropZone?.classList.remove('drag-over-img');
     });
-    dropZone?.addEventListener('drop', (e) => {
+    modalCard?.addEventListener('drop', (e) => {
+      if (draggedPhotoId) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
-      dropZone.classList.remove('drag-over');
+      dropZone?.classList.remove('drag-over-img');
       if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
         void addFiles(Array.from(e.dataTransfer.files));
       }
+    });
+
+    modalRoot.querySelector('#btn-sort-natural')?.addEventListener('click', () => {
+      items.sort((a, b) => naturalNameCollator.compare(a.name, b.name));
+      render();
+    });
+
+    modalRoot.querySelector('#btn-sort-reverse')?.addEventListener('click', () => {
+      items.reverse();
+      render();
+    });
+
+    modalRoot.querySelectorAll<HTMLButtonElement>('[data-pview]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.pview as PhotoPreviewMode | undefined;
+        if (next && next !== previewMode) {
+          previewMode = next;
+          render();
+        }
+      });
+    });
+
+    // 卡片拖拽排序
+    modalRoot.querySelectorAll<HTMLElement>('.photo-card').forEach((card) => {
+      const photoId = card.dataset.photoId;
+      if (!photoId) {
+        return;
+      }
+      card.addEventListener('dragstart', (e) => {
+        // 如果用户在输入框内选中文字，不触发拖拽
+        const target = e.target as HTMLElement | null;
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+          e.preventDefault();
+          return;
+        }
+        draggedPhotoId = photoId;
+        card.classList.add('dragging-photo');
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', photoId);
+        }
+      });
+      card.addEventListener('dragend', () => {
+        draggedPhotoId = null;
+        card.classList.remove('dragging-photo');
+        modalRoot.querySelectorAll('.photo-card').forEach((el) => {
+          el.classList.remove('drag-over-before', 'drag-over-after');
+        });
+      });
+      card.addEventListener('dragover', (e) => {
+        if (!draggedPhotoId || draggedPhotoId === photoId) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = card.getBoundingClientRect();
+        const isBefore =
+          previewMode === 'grid'
+            ? e.clientX < rect.left + rect.width / 2
+            : e.clientY < rect.top + rect.height / 2;
+        card.classList.toggle('drag-over-before', isBefore);
+        card.classList.toggle('drag-over-after', !isBefore);
+      });
+      card.addEventListener('dragleave', () => {
+        card.classList.remove('drag-over-before', 'drag-over-after');
+      });
+      card.addEventListener('drop', (e) => {
+        if (!draggedPhotoId || draggedPhotoId === photoId) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = card.getBoundingClientRect();
+        const isBefore =
+          previewMode === 'grid'
+            ? e.clientX < rect.left + rect.width / 2
+            : e.clientY < rect.top + rect.height / 2;
+        const fromIdx = items.findIndex((x) => x.id === draggedPhotoId);
+        const targetIdx = items.findIndex((x) => x.id === photoId);
+        draggedPhotoId = null;
+        card.classList.remove('drag-over-before', 'drag-over-after');
+        if (fromIdx >= 0 && targetIdx >= 0 && fromIdx !== targetIdx) {
+          const [moved] = items.splice(fromIdx, 1);
+          if (moved) {
+            const newTargetIdx = items.findIndex((x) => x.id === photoId);
+            const insertAt = isBefore ? newTargetIdx : newTargetIdx + 1;
+            items.splice(Math.max(0, insertAt), 0, moved);
+            render();
+          }
+        }
+      });
+    });
+
+    // 直接输入页码重排
+    modalRoot.querySelectorAll<HTMLInputElement>('[data-jump-idx]').forEach((inp) => {
+      const commitJump = (): void => {
+        const fromIdx = Number(inp.dataset.jumpIdx);
+        const raw = Math.round(Number(inp.value));
+        if (!Number.isFinite(raw)) {
+          inp.value = String(fromIdx + 1);
+          return;
+        }
+        const toIdx = Math.max(0, Math.min(items.length - 1, raw - 1));
+        if (toIdx !== fromIdx) {
+          moveItemToIndex(fromIdx, toIdx);
+          render();
+        } else {
+          inp.value = String(fromIdx + 1);
+        }
+      };
+      inp.addEventListener('change', commitJump);
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitJump();
+        }
+      });
+    });
+
+    // 点击照片或 🔍 按钮打开全屏高清灯箱
+    modalRoot.querySelectorAll<HTMLElement>('[data-zoom-idx]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const idx = Number(el.dataset.zoomIdx);
+        if (Number.isFinite(idx) && idx >= 0 && idx < items.length) {
+          lightboxIndex = idx;
+          renderLightbox();
+        }
+      });
     });
 
     modalRoot.querySelectorAll<HTMLInputElement>('[data-note-id]').forEach((inp) => {
@@ -297,13 +654,8 @@ export async function renderCustomPhotoDocModal(
       btn.addEventListener('click', () => {
         const idx = Number(btn.dataset.moveUp);
         if (idx > 0 && idx < items.length) {
-          const prev = items[idx - 1];
-          const curr = items[idx];
-          if (prev && curr) {
-            items[idx - 1] = curr;
-            items[idx] = prev;
-            render();
-          }
+          moveItemToIndex(idx, idx - 1);
+          render();
         }
       });
     });
@@ -312,13 +664,8 @@ export async function renderCustomPhotoDocModal(
       btn.addEventListener('click', () => {
         const idx = Number(btn.dataset.moveDown);
         if (idx >= 0 && idx < items.length - 1) {
-          const curr = items[idx];
-          const next = items[idx + 1];
-          if (curr && next) {
-            items[idx] = next;
-            items[idx + 1] = curr;
-            render();
-          }
+          moveItemToIndex(idx, idx + 1);
+          render();
         }
       });
     });

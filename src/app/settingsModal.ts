@@ -12,6 +12,21 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+interface DesktopBridgeApi {
+  isDesktop?: boolean;
+  getStorageInfo?: () => Promise<{
+    userDataPath: string;
+    isPortable: boolean;
+    migratedFrom: string | null;
+  }>;
+  openDataFolder?: () => Promise<{ ok: boolean }>;
+  importLegacyData?: () => Promise<{ ok: boolean; canceled?: boolean; message?: string }>;
+}
+
+function getDesktopBridge(): DesktopBridgeApi | undefined {
+  return (window as Window & { desktopBridge?: DesktopBridgeApi }).desktopBridge;
+}
+
 export interface SettingsModalCallbacks {
   onClose: () => void;
   onSaved: (message: string) => void;
@@ -31,6 +46,10 @@ export async function renderSettingsModal(
   initialTab: 'ai' | 'general' = 'ai',
 ): Promise<void> {
   const storageInfo = await library.getStorageStatus();
+  const desktopBridge = getDesktopBridge();
+  const desktopStorage = desktopBridge?.getStorageInfo
+    ? await desktopBridge.getStorageInfo().catch(() => null)
+    : null;
   let currentTab: 'ai' | 'general' = initialTab;
 
   // 本地草稿副本，支持在弹窗内自由切换/新增/保存多套配置方案
@@ -349,6 +368,36 @@ export async function renderSettingsModal(
               </div>
             </div>
 
+            ${
+              desktopStorage
+                ? `
+                <div class="storage-card">
+                  <div class="storage-card-row">
+                    <strong>桌面版跨版本共享数据目录</strong>
+                    <span class="badge ${desktopStorage.isPortable ? 'badge-info' : 'badge-ok'}">
+                      ${desktopStorage.isPortable ? '便携模式 (portable.flag)' : '跨版本自动继承'}
+                    </span>
+                  </div>
+                  <div class="storage-card-meta">
+                    当前数据位置：<code>${escapeHtml(desktopStorage.userDataPath)}</code>
+                  </div>
+                  <div class="storage-card-meta">
+                    以后升级任意新版本 .exe 都会自动读取该目录，<strong>无需重新导入资料或重配模型</strong>。如需切换或恢复其他旧版本文件夹的数据，可点下方按钮一键导入（会自动备份当前数据）。
+                  </div>
+                  ${
+                    desktopStorage.migratedFrom
+                      ? `<div class="storage-card-meta">已自动从旧版迁移：<code>${escapeHtml(desktopStorage.migratedFrom)}</code></div>`
+                      : ''
+                  }
+                  <div class="storage-card-actions">
+                    <button id="btn-open-data-dir" class="btn btn-sm" type="button">📁 打开数据目录</button>
+                    <button id="btn-import-legacy-data" class="btn btn-sm btn-primary" type="button">🔄 从旧版本目录导入/切换数据…</button>
+                  </div>
+                </div>
+              `
+                : ''
+            }
+
             <div class="form-field">
               <label class="checkbox-label">
                 <input id="set-cache-blobs" type="checkbox" ${library.settings.cacheBlobsForOfflineRestart ? 'checked' : ''} />
@@ -554,6 +603,14 @@ export async function renderSettingsModal(
 
     modalRoot.querySelector('#btn-export-bookmarks')?.addEventListener('click', () => {
       callbacks.onExportBookmarks();
+    });
+
+    modalRoot.querySelector('#btn-open-data-dir')?.addEventListener('click', () => {
+      void desktopBridge?.openDataFolder?.();
+    });
+
+    modalRoot.querySelector('#btn-import-legacy-data')?.addEventListener('click', () => {
+      void desktopBridge?.importLegacyData?.();
     });
 
     modalRoot.querySelector('#modal-save')?.addEventListener('click', () => {
